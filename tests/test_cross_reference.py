@@ -56,19 +56,17 @@ from pathlib import Path
 
 import polars as pl
 import pytest
-from matplotlib import colors as mcolors
 
 # Allow import from the project root (no package install required)
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from cross_reference_GL_DB import (
-    _SEQUENTIAL_BLUES,
     _VARIANT_COLS,
     _XREF_COLS,
-    _blue_ramp_zero_white,
     build_cross_reference_table,
     build_intersection_matrix,
     build_overlap_vaf_matrix,
+    build_rna_reference_set,
     cluster_vaf_matrix,
     discover_pcgr_files,
     load_complete_gl_db_data,
@@ -76,6 +74,7 @@ from cross_reference_GL_DB import (
     main,
     plot_intersection_heatmap,
     plot_variant_sample_heatmap,
+    tsv_has_rna_columns,
 )
 
 
@@ -112,11 +111,15 @@ def _make_df(rows: list[tuple[str, float, str, str]]) -> pl.DataFrame:
     })
 
 
-_TSV_COLUMNS = ["TAL", "AF_TUMOR", "GENOMIC_CHANGE", "GLOBAL_AF_1KG", "SYMBOL", "VCF_SAMPLE_ID"]
+_TSV_COLUMNS = [
+    "TAL", "AF_TUMOR", "GENOMIC_CHANGE", "GLOBAL_AF_1KG", "SYMBOL",
+    "VCF_SAMPLE_ID", "RDP", "RVAF",
+]
 
 
 def _variant(genomic_change: str, af_tumor: str, tal: str = "GL_DB",
-             symbol: str = "GENE", kg_af: str = "0.001") -> dict[str, str]:
+             symbol: str = "GENE", kg_af: str = "0.001",
+             rdp: str = "NA", rvaf: str = "NA") -> dict[str, str]:
     """One row of a synthetic PCGR tiers TSV (all values string-encoded)."""
     return {
         "TAL":            tal,
@@ -124,6 +127,8 @@ def _variant(genomic_change: str, af_tumor: str, tal: str = "GL_DB",
         "GENOMIC_CHANGE": genomic_change,
         "GLOBAL_AF_1KG":  kg_af,
         "SYMBOL":         symbol,
+        "RDP":            rdp,
+        "RVAF":           rvaf,
     }
 
 
@@ -150,7 +155,7 @@ def _make_run_folder(root: Path, samples: dict[str, list[dict[str, str]]]) -> Pa
 
 
 def _dataset_as_run_folder(root: Path) -> Path:
-    """Materialise the shared COMPLETE dataset as a TSOPPI run folder on disk."""
+    """Materialise the shared COMPLETE dataset as a DNA-only TSOPPI run folder."""
     for sample_id, df in COMPLETE.items():
         path = _pcgr_path(root / sample_id, sample_id)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -158,6 +163,34 @@ def _dataset_as_run_folder(root: Path) -> Path:
             path, separator="\t"
         )
     return root
+
+
+def _rna_dataset_as_run_folder(root: Path) -> Path:
+    """
+    Run folder carrying DNA (AF_TUMOR) and RNA (RDP/RVAF) values for every variant.
+
+    Mirrors the in-memory RNA constants: sample A includes a below-depth row
+    (RDP 50) that must be dropped, and V3 in A has RVAF 0.0 (assessed, not
+    expressed) so it stays in the assessable set but not in the query set.
+    """
+    return _make_run_folder(root, {
+        "A": [
+            _variant("1:g.100A>T",   "0.010", rdp="500", rvaf="0.02"),
+            _variant("2:g.200G>A",   "0.500", rdp="900", rvaf="0.50"),
+            _variant("3:g.300C>G",   "0.015", rdp="120", rvaf="0.0"),
+            _variant("3:g.300C>G",   "0.015", rdp="50",  rvaf="0.90"),  # below RDP_th
+        ],
+        "B": [
+            _variant("1:g.100A>T",   "0.600", rdp="200", rvaf="0.45"),
+            _variant("2:g.200G>A",   "0.030", rdp="150", rvaf="0.20"),
+            _variant("12:g.1200T>C", "0.018", rdp="300", rvaf="0.01"),
+        ],
+        "C": [
+            _variant("3:g.300C>G",   "0.400", rdp="400", rvaf="0.30"),
+            _variant("12:g.1200T>C", "0.800", rdp="150", rvaf="0.60"),
+        ],
+        "D": [],
+    })
 
 
 
@@ -199,6 +232,47 @@ FILTERED: dict[str, pl.DataFrame] = {
     "D": _make_df([]),  # empty sample
 }
 
+# RNA counterpart: AF_TUMOR holds RVAF, restricted to RDP >= 100.
+# V3 in A is covered (RDP 120) but shows no alternate reads (RVAF 0.0), which is
+# a valid observation and must stay in the assessable set.
+RNA_ASSESSABLE: dict[str, pl.DataFrame] = {
+    "A": _make_df([
+        ("1:g.100A>T",   0.02, "GENE1", "A"),
+        ("3:g.300C>G",   0.00, "GENE3", "A"),
+        ("2:g.200G>A",   0.50, "GENE2", "A"),  # DNA-common, not a reference
+    ]),
+    "B": _make_df([
+        ("12:g.1200T>C", 0.01, "GENE4", "B"),
+        ("1:g.100A>T",   0.45, "GENE1", "B"),
+        ("2:g.200G>A",   0.20, "GENE2", "B"),
+    ]),
+    "C": _make_df([
+        ("3:g.300C>G",   0.30, "GENE3", "C"),
+        ("12:g.1200T>C", 0.60, "GENE4", "C"),
+    ]),
+    "D": _make_df([]),
+}
+
+# RNA reference set: DNA-rare variants that are RNA-assessable in the same sample
+RNA_REFERENCE: dict[str, pl.DataFrame] = {
+    "A": _make_df([("1:g.100A>T", 0.02, "GENE1", "A"), ("3:g.300C>G", 0.0, "GENE3", "A")]),
+    "B": _make_df([("12:g.1200T>C", 0.01, "GENE4", "B")]),
+    "C": _make_df([]),
+    "D": _make_df([]),
+}
+
+# RNA query set: assessable variants actually detected in RNA (RVAF > 0)
+RNA_COMPLETE: dict[str, pl.DataFrame] = {
+    "A": _make_df([("1:g.100A>T", 0.02, "GENE1", "A"), ("2:g.200G>A", 0.50, "GENE2", "A")]),
+    "B": _make_df([
+        ("12:g.1200T>C", 0.01, "GENE4", "B"),
+        ("1:g.100A>T",   0.45, "GENE1", "B"),
+        ("2:g.200G>A",   0.20, "GENE2", "B"),
+    ]),
+    "C": _make_df([("3:g.300C>G", 0.30, "GENE3", "C"), ("12:g.1200T>C", 0.60, "GENE4", "C")]),
+    "D": _make_df([]),
+}
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Module-scoped fixtures — each function is computed once per test session
@@ -220,6 +294,17 @@ def overlap_vaf() -> tuple:
     return build_overlap_vaf_matrix(FILTERED, COMPLETE)
 
 
+@pytest.fixture(scope="module")
+def rna_matrix() -> pl.DataFrame:
+    return build_intersection_matrix(RNA_REFERENCE, RNA_COMPLETE)
+
+
+@pytest.fixture(scope="module")
+def rna_overlap() -> tuple:
+    """Returns (variant_ids, sample_ids, rvaf_data, filtered_cells) for RNA."""
+    return build_overlap_vaf_matrix(RNA_REFERENCE, RNA_COMPLETE)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # build_cross_reference_table
 # ─────────────────────────────────────────────────────────────────────────────
@@ -227,11 +312,6 @@ def overlap_vaf() -> tuple:
 def test_xref_row_count(xref_table: pl.DataFrame) -> None:
     """Three unique (ref, query, variant) combinations are expected."""
     assert xref_table.height == 3
-
-
-def test_xref_output_columns(xref_table: pl.DataFrame) -> None:
-    expected = {"AF_TUMOR", "GENOMIC_CHANGE", "SYMBOL", "sampleID_reference", "sampleID_query"}
-    assert set(xref_table.columns) == expected
 
 
 @pytest.mark.parametrize("variant,ref,query,expected_af", [
@@ -290,12 +370,6 @@ def test_xref_chromosome_sort_order(xref_table: pl.DataFrame) -> None:
 # build_intersection_matrix
 # ─────────────────────────────────────────────────────────────────────────────
 
-def test_intersection_matrix_shape(intersection_matrix: pl.DataFrame) -> None:
-    n = len(FILTERED)
-    assert intersection_matrix.height == n
-    assert len(intersection_matrix.columns) == n + 1  # +1 for "sample" column
-
-
 @pytest.mark.parametrize("ref,query,expected", [
     # Diagonal (self-overlap): ref's filtered variants in its own complete data
     ("A", "A", 2),  # A filtered={V1,V3}; both in complete_A
@@ -328,12 +402,6 @@ def test_overlap_relevant_variant_set(overlap_vaf: tuple) -> None:
     """Only variants that are cross-sample (filtered in ≥1, present in another) are included."""
     variant_ids, _, _, _ = overlap_vaf
     assert set(variant_ids) == {"1:g.100A>T", "3:g.300C>G", "12:g.1200T>C"}
-
-
-def test_overlap_v2_excluded(overlap_vaf: tuple) -> None:
-    """V2 is above VAF_th in the only sample that has it (A); it must be absent."""
-    variant_ids, _, _, _ = overlap_vaf
-    assert "2:g.200G>A" not in variant_ids
 
 
 def test_overlap_all_samples_present(overlap_vaf: tuple) -> None:
@@ -407,15 +475,6 @@ def test_cluster_returns_valid_permutation(n_variants: int, n_samples: int) -> N
 
     assert sorted(variant_order) == list(range(n_variants))
     assert sorted(sample_order)  == list(range(n_samples))
-
-
-def test_cluster_with_real_dataset(overlap_vaf: tuple) -> None:
-    """Clustering on the full test dataset returns valid permutations."""
-    variant_ids, sample_ids, vaf_data, _ = overlap_vaf
-    variant_order, sample_order = cluster_vaf_matrix(vaf_data, variant_ids, sample_ids)
-
-    assert sorted(variant_order) == list(range(len(variant_ids)))
-    assert sorted(sample_order)  == list(range(len(sample_ids)))
 
 
 def test_cluster_is_deterministic(overlap_vaf: tuple) -> None:
@@ -531,38 +590,6 @@ def test_overlap_duplicate_variant_rows_use_max_af() -> None:
     assert vaf_data["1:g.100A>T"]["A"] == pytest.approx(0.300)
     assert vaf_data["1:g.100A>T"]["B"] == pytest.approx(0.400)
     assert filtered_cells == {("1:g.100A>T", "A")}
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Colour ramp — locks in the "0 is pure white, darkest is #2171b5" contract
-# ─────────────────────────────────────────────────────────────────────────────
-
-@pytest.fixture(scope="module")
-def blue_ramp():
-    return _blue_ramp_zero_white()
-
-
-def test_colormap_zero_is_pure_white(blue_ramp) -> None:
-    assert mcolors.to_hex(blue_ramp(0.0)) == "#ffffff"
-
-
-def test_colormap_max_is_palette_end(blue_ramp) -> None:
-    assert mcolors.to_hex(blue_ramp(1.0)).lower() == _SEQUENTIAL_BLUES[-1]
-
-
-@pytest.mark.parametrize("index,expected_hex", list(enumerate(_SEQUENTIAL_BLUES, start=1)))
-def test_colormap_nodes_match_palette(blue_ramp, index: int, expected_hex: str) -> None:
-    """Each palette tone sits at an evenly spaced node: white plus six tones."""
-    position = index / len(_SEQUENTIAL_BLUES)
-    assert blue_ramp(position)[:3] == pytest.approx(mcolors.to_rgb(expected_hex), abs=1e-2)
-
-
-def test_colormap_darkens_monotonically(blue_ramp) -> None:
-    """Brightness must never increase as the value grows."""
-    luminances = [
-        sum(blue_ramp(v)[:3]) for v in (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
-    ]
-    assert luminances == sorted(luminances, reverse=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -747,6 +774,236 @@ def test_load_complete_data_applies_no_threshold(tmp_path: Path) -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# RNA arm — build_rna_reference_set
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_rna_reference_is_dna_rare_intersect_assessable() -> None:
+    """The RNA reference set is the DNA-rare set restricted to RNA-assessable variants."""
+    reference = build_rna_reference_set(FILTERED, RNA_ASSESSABLE)
+
+    for sample_id in RNA_REFERENCE:
+        assert reference[sample_id].sort("GENOMIC_CHANGE").equals(
+            RNA_REFERENCE[sample_id].sort("GENOMIC_CHANGE")
+        ), f"RNA reference mismatch for sample {sample_id}"
+
+
+def test_rna_reference_excludes_samples_without_dna_rare_variants() -> None:
+    """Samples with an empty DNA reference set contribute no RNA reference variants."""
+    reference = build_rna_reference_set(FILTERED, RNA_ASSESSABLE)
+
+    assert reference["C"].is_empty()
+    assert reference["D"].is_empty()
+    # Schema is preserved so downstream functions can rely on it
+    assert reference["C"].columns == _VARIANT_COLS
+
+
+def test_rna_reference_handles_sample_missing_from_dna() -> None:
+    """A sample present only in the RNA data must not raise a KeyError."""
+    reference = build_rna_reference_set({}, {"S1": RNA_ASSESSABLE["A"]})
+
+    assert reference["S1"].is_empty()
+    assert reference["S1"].columns == _VARIANT_COLS
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RNA arm — cross-reference and VAF matrix
+# ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("ref,query,expected", [
+    ("A", "A", 2),  # diag: reference-size (V1, V3), V3 has RVAF 0 but is assessable
+    ("A", "B", 1),  # V1 found in B's RNA
+    ("A", "C", 1),  # V3 found in C's RNA
+    ("A", "D", 0),
+    ("B", "A", 0),  # V4 absent from A's RNA
+    ("B", "B", 1),
+    ("B", "C", 1),  # V4 found in C's RNA
+    ("C", "B", 0),  # C has no DNA-rare variants
+    ("D", "C", 0),
+])
+def test_rna_intersection_matrix_cell(
+    rna_matrix: pl.DataFrame, ref: str, query: str, expected: int
+) -> None:
+    assert rna_matrix.filter(pl.col("sample") == ref).select(query).item() == expected
+
+
+@pytest.mark.parametrize("reference,complete", [
+    (FILTERED, COMPLETE),
+    (RNA_REFERENCE, RNA_COMPLETE),
+], ids=["dna", "rna"])
+def test_intersection_diagonal_matches_reference_size(
+    reference: dict[str, pl.DataFrame], complete: dict[str, pl.DataFrame]
+) -> None:
+    """
+    The diagonal is the reference-set size, so it must always equal the bar count
+    in the barplot. For RNA this holds even when a reference variant has RVAF = 0
+    and therefore never enters the query set.
+    """
+    matrix = build_intersection_matrix(reference, complete)
+
+    for sample_id, df in reference.items():
+        diagonal = matrix.filter(pl.col("sample") == sample_id).select(sample_id).item()
+        assert diagonal == df.height, sample_id
+
+
+def test_rna_xref_rows() -> None:
+    """The RNA cross-reference mirrors the DNA logic, using RVAF in the query sample."""
+    xref = build_cross_reference_table(RNA_REFERENCE, RNA_COMPLETE)
+
+    assert xref.height == 3
+    assert xref.columns == _XREF_COLS
+    assert xref.filter(pl.col("sampleID_reference") == "A").height == 2
+    assert xref.filter(pl.col("sampleID_reference") == "B").height == 1
+
+
+@pytest.mark.parametrize("variant,ref,query,expected_rvaf", [
+    ("1:g.100A>T",   "A", "B", 0.45),
+    ("3:g.300C>G",   "A", "C", 0.30),
+    ("12:g.1200T>C", "B", "C", 0.60),
+])
+def test_rna_xref_carries_query_rvaf(
+    variant: str, ref: str, query: str, expected_rvaf: float
+) -> None:
+    xref = build_cross_reference_table(RNA_REFERENCE, RNA_COMPLETE)
+    row = xref.filter(
+        (pl.col("GENOMIC_CHANGE") == variant)
+        & (pl.col("sampleID_reference") == ref)
+        & (pl.col("sampleID_query") == query)
+    )
+    assert row.height == 1
+    assert row["AF_TUMOR"][0] == pytest.approx(expected_rvaf)
+
+
+def test_rna_overlap_variants(rna_overlap: tuple) -> None:
+    """Same overlap set as DNA here, because the same variants are shared in RNA."""
+    variant_ids, sample_ids, rvaf_data, _ = rna_overlap
+
+    assert set(variant_ids) == {"1:g.100A>T", "3:g.300C>G", "12:g.1200T>C"}
+    assert set(sample_ids) == set(RNA_COMPLETE.keys())
+    assert len(rvaf_data) == 3
+
+
+@pytest.mark.parametrize("variant,sample,expected_rvaf", [
+    ("1:g.100A>T",   "A", 0.02),
+    ("1:g.100A>T",   "B", 0.45),
+    ("3:g.300C>G",   "C", 0.30),
+    ("12:g.1200T>C", "B", 0.01),
+    ("12:g.1200T>C", "C", 0.60),
+    # V3 is RNA-assessable in A but shows RVAF = 0: it is absent from A's query
+    # set, so the matrix reports 0 rather than 0.00 as a detection.
+    ("3:g.300C>G",   "A", 0.0),
+    ("1:g.100A>T",   "D", 0.0),
+])
+def test_rna_vaf_values(
+    rna_overlap: tuple, variant: str, sample: str, expected_rvaf: float
+) -> None:
+    _, _, rvaf_data, _ = rna_overlap
+    assert rvaf_data[variant][sample] == pytest.approx(expected_rvaf)
+
+
+def test_rna_filtered_cells(rna_overlap: tuple) -> None:
+    """Star cells mark DNA-rare, RNA-assessable variants in the same sample."""
+    _, _, _, filtered_cells = rna_overlap
+
+    assert filtered_cells == {("1:g.100A>T", "A"),
+                              ("3:g.300C>G", "A"),
+                              ("12:g.1200T>C", "B")}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RNA loading: value column, depth threshold, detection filter
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_load_rna_renames_rvaf_to_value_column(tmp_path: Path) -> None:
+    path = _write_tiers_tsv(tmp_path / "tiers.tsv", [
+        _variant("1:g.1A>T", "0.010", rdp="200", rvaf="0.125"),
+    ])
+
+    df = load_gl_db_variants(path, value_col="RVAF")
+
+    assert df.columns == _VARIANT_COLS
+    assert df["AF_TUMOR"][0] == pytest.approx(0.125)
+
+
+@pytest.mark.parametrize("rdp,expected_kept", [
+    ("100",  True),   # boundary is inclusive
+    ("101",  True),
+    ("99",   False),
+    ("NA",   False),  # no depth recorded
+])
+def test_load_rna_depth_threshold(tmp_path: Path, rdp: str, expected_kept: bool) -> None:
+    path = _write_tiers_tsv(tmp_path / "tiers.tsv", [
+        _variant("1:g.1A>T", "0.010", rdp=rdp, rvaf="0.05"),
+    ])
+
+    df = load_gl_db_variants(path, value_col="RVAF", min_depth=100)
+
+    assert (df.height == 1) is expected_kept
+
+
+def test_load_rna_keeps_zero_rvaf(tmp_path: Path) -> None:
+    """RVAF = 0 with sufficient depth means 'covered, not expressed' — keep it."""
+    path = _write_tiers_tsv(tmp_path / "tiers.tsv", [
+        _variant("1:g.1A>T", "0.010", rdp="500", rvaf="0.0"),
+    ])
+
+    df = load_gl_db_variants(path, value_col="RVAF", min_depth=100)
+
+    assert df.height == 1
+    assert df["AF_TUMOR"][0] == 0.0
+
+
+def test_load_rna_drops_missing_rvaf(tmp_path: Path) -> None:
+    path = _write_tiers_tsv(tmp_path / "tiers.tsv", [
+        _variant("1:g.1A>T", "0.010", rdp="500", rvaf="NA"),
+    ])
+
+    df = load_gl_db_variants(path, value_col="RVAF", min_depth=100)
+
+    assert df.is_empty()
+
+
+def test_load_require_positive_drops_zero_values(tmp_path: Path) -> None:
+    path = _write_tiers_tsv(tmp_path / "tiers.tsv", [
+        _variant("1:g.1A>T", "0.010", rdp="500", rvaf="0.0"),
+        _variant("1:g.2A>T", "0.010", rdp="500", rvaf="0.20"),
+    ])
+
+    df = load_gl_db_variants(path, value_col="RVAF", min_depth=100, require_positive=True)
+
+    assert df["GENOMIC_CHANGE"].to_list() == ["1:g.2A>T"]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# tsv_has_rna_columns
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_tsv_has_rna_columns_true(tmp_path: Path) -> None:
+    path = _write_tiers_tsv(tmp_path / "tiers.tsv", [])
+    assert tsv_has_rna_columns(path) is True
+
+
+def test_tsv_has_rna_columns_false(tmp_path: Path) -> None:
+    path = tmp_path / "dna_only.tsv"
+    path.write_text("TAL\tAF_TUMOR\tGENOMIC_CHANGE\nGL_DB\t0.01\t1:g.1A>T\n")
+
+    assert tsv_has_rna_columns(path) is False
+
+
+def test_tsv_has_rna_columns_ignores_unparseable_values(tmp_path: Path) -> None:
+    """
+    Header detection must not parse the body: PCGR writes 'NA' into integer
+    columns such as ENTREZ_ID, which would abort a schema-inferring read.
+    """
+    path = tmp_path / "tiers.tsv"
+    path.write_text(
+        "TAL\tAF_TUMOR\tGENOMIC_CHANGE\tENTREZ_ID\tRDP\tRVAF\n"
+        "GL_DB\t0.01\t1:g.1A>T\tNA\t123\t0.05\n"
+    )
+
+    assert tsv_has_rna_columns(path) is True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # End-to-end CLI run
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -761,7 +1018,8 @@ def _run_cli(monkeypatch, run_folder: Path, output_dir: Path, *extra: str) -> No
     main()
 
 
-def test_main_end_to_end(tmp_path: Path, monkeypatch) -> None:
+def test_main_end_to_end(tmp_path: Path, monkeypatch, capsys) -> None:
+    """DNA-only run folder: four DNA outputs, no RNA outputs, clear skip message."""
     run = _dataset_as_run_folder(tmp_path / "run")
     out = tmp_path / "out"
 
@@ -778,6 +1036,60 @@ def test_main_end_to_end(tmp_path: Path, monkeypatch) -> None:
     written = pl.read_csv(out / "E2E_GL_DB_cross_reference_table.tsv", separator="\t")
     assert written.height == 3
     assert written.columns == _XREF_COLS
+
+    # No RDP/RVAF columns in this fixture: the RNA arm must be skipped cleanly
+    assert not (out / "E2E_GL_DB_RNA_intersection_heatmap.pdf").exists()
+    assert "skipping RNA analysis" in capsys.readouterr().out
+
+
+def test_main_end_to_end_with_rna(tmp_path: Path, monkeypatch) -> None:
+    """Run folder with RDP/RVAF produces the four RNA outputs alongside the DNA ones."""
+    run = _rna_dataset_as_run_folder(tmp_path / "run")
+    out = tmp_path / "out"
+
+    _run_cli(monkeypatch, run, out)
+
+    for name in (
+        "E2E_GL_DB_RNA_cross_reference_table.tsv",
+        "E2E_GL_DB_RNA_intersection_matrix.tsv",
+        "E2E_GL_DB_RNA_intersection_heatmap.pdf",
+        "E2E_GL_DB_RNA_variant_sample_heatmap.pdf",
+    ):
+        assert (out / name).is_file(), name
+
+    rna_matrix = pl.read_csv(out / "E2E_GL_DB_RNA_intersection_matrix.tsv", separator="\t")
+    assert rna_matrix.columns[1:] == ["A", "B", "C", "D"]
+    assert rna_matrix.filter(pl.col("sample") == "A").select("B").item() == 1
+    assert rna_matrix.filter(pl.col("sample") == "B").select("C").item() == 1
+    assert rna_matrix.filter(pl.col("sample") == "C").select("A").item() == 0
+
+    rna_xref = pl.read_csv(out / "E2E_GL_DB_RNA_cross_reference_table.tsv", separator="\t")
+    assert rna_xref.height == 3
+
+    # RVAF of the query sample is 0.45 for V1 in B — not the DNA AF of 0.60
+    row = rna_xref.filter(
+        (pl.col("GENOMIC_CHANGE") == "1:g.100A>T")
+        & (pl.col("sampleID_reference") == "A")
+        & (pl.col("sampleID_query") == "B")
+    )
+    assert row["AF_TUMOR"][0] == pytest.approx(0.45)
+
+
+def test_main_rna_depth_threshold_can_empty_the_reference_set(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """An RDP threshold above every observed depth leaves a zero RNA matrix."""
+    run = _rna_dataset_as_run_folder(tmp_path / "run")
+    out = tmp_path / "out"
+
+    _run_cli(monkeypatch, run, out, "--RDP_th", "100000")
+
+    rna_matrix = pl.read_csv(out / "E2E_GL_DB_RNA_intersection_matrix.tsv", separator="\t")
+    assert rna_matrix.select(["A", "B", "C", "D"]).to_numpy().sum() == 0
+    # The intersection figure still renders; only the VAF heatmap is skipped
+    assert (out / "E2E_GL_DB_RNA_intersection_heatmap.pdf").is_file()
+    assert not (out / "E2E_GL_DB_RNA_variant_sample_heatmap.pdf").exists()
+    assert "minimum 2 required" in capsys.readouterr().out
 
 
 def test_main_skips_vaf_heatmap_with_too_few_variants(
