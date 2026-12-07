@@ -72,6 +72,15 @@ def parse_args() -> argparse.Namespace:
              "Variants with missing AF_TUMOR are excluded.",
     )
     parser.add_argument(
+        "--RDP_th",
+        type=int,
+        default=100,
+        metavar="INT",
+        help="Minimum RNA read depth (RDP) for a variant to be assessed in the "
+             "RNA analysis. The RNA figures are skipped if the PCGR TSVs lack "
+             "the RDP/RVAF columns.",
+    )
+    parser.add_argument(
         "--output_dir",
         type=Path,
         default=None,
@@ -146,22 +155,40 @@ def discover_pcgr_files(run_folder: Path) -> dict[str, Path]:
 # Filtering # 
 # --------- #
 
-def load_gl_db_variants(tsv_path : Path,
-                        vaf_th   : float | None = None) -> pl.DataFrame:
+def load_gl_db_variants(tsv_path         : Path,
+                        vaf_th           : float | None = None,
+                        value_col        : str = "AF_TUMOR",
+                        min_depth        : float | None = None,
+                        depth_col        : str = "RDP",
+                        require_positive : bool = False) -> pl.DataFrame:
     """
     Load GL_DB variants from a PCGR tiers TSV.
-    
-    Always filters by TAL == "GL_DB" and AF_TUMOR present.
-    Optionally applies VAF threshold: if vaf_th is provided, only returns
-    variants with AF_TUMOR <= vaf_th.
+
+    Always filters by TAL == "GL_DB" and by the requested value column being
+    present. Optionally applies a minimum read depth and a VAF threshold.
+
+    The selected value column is renamed to the canonical ``AF_TUMOR`` in the
+    returned frame, so every downstream function works unchanged whether the
+    values are DNA (AF_TUMOR) or RNA (RVAF) frequencies.
 
     Parameters
     ----------
     tsv_path : Path
-        Path to the PCGR tiers TSV file
+        Path to the PCGR tiers TSV file.
     vaf_th : float | None
-        If provided, filter to AF_TUMOR <= vaf_th.
-        If None, return all GL_DB variants with AF_TUMOR present.
+        If provided, filter to value <= vaf_th.
+        If None, return all GL_DB variants with the value present.
+    value_col : str
+        Column holding the frequency to analyse: "AF_TUMOR" for DNA (default),
+        "RVAF" for RNA.
+    min_depth : float | None
+        If provided, keep only variants with ``depth_col`` >= min_depth. RNA
+        frequencies are meaningless without sufficient RNA read support.
+    depth_col : str
+        Column holding sequencing depth; "RDP" (RNA depth) by default.
+    require_positive : bool
+        If True, drop variants with a value of 0. Used for the RNA query set,
+        where "present" must mean "alt reads were actually observed".
 
     Returns
     -------
@@ -169,17 +196,26 @@ def load_gl_db_variants(tsv_path : Path,
     """
     df = pl.read_csv(tsv_path, separator="\t", infer_schema_length=0)
 
-    # String-encoded "NA" → null; then cast to float for numeric comparison
+    # String-encoded "NA" → null; then cast to float for numeric comparison.
+    # Rename to the canonical value column so downstream code stays modality-agnostic.
     df = df.with_columns(
-        pl.col("GLOBAL_AF_1KG").replace("NA", None).cast(pl.Float64),
-        pl.col("AF_TUMOR").replace("NA", None).cast(pl.Float64),
+        pl.col(value_col).replace("NA", None).cast(pl.Float64).alias("AF_TUMOR"),
     )
 
-    # Base filter: TAL == GL_DB AND AF_TUMOR is present
+    # Optional depth filter (RNA only): low-depth calls cannot be assessed
+    if min_depth is not None:
+        df = df.with_columns(
+            pl.col(depth_col).replace("NA", None).cast(pl.Float64).alias("_DEPTH")
+        ).filter(pl.col("_DEPTH") >= min_depth)
+
+    # Base filter: TAL == GL_DB AND value is present
     df = df.filter(
         (pl.col("TAL") == "GL_DB")
         & pl.col("AF_TUMOR").is_not_null()
     )
+
+    if require_positive:
+        df = df.filter(pl.col("AF_TUMOR") > 0)
 
     # Optional VAF threshold
     if vaf_th is not None:
@@ -206,6 +242,55 @@ def load_complete_gl_db_data(pcgr_files: dict[str, Path]) -> dict[str, pl.DataFr
         complete_data[sample_id] = load_gl_db_variants(tsv_path, vaf_th=None)
     
     return complete_data
+
+
+def tsv_has_rna_columns(tsv_path: Path) -> bool:
+    """
+    True if the PCGR tiers TSV carries the RNA columns RDP and RVAF.
+
+    Reads only the header line: letting polars parse the file here would trip
+    over non-numeric markers such as 'NA' in unrelated columns.
+    """
+    with tsv_path.open(encoding="utf-8") as handle:
+        header = handle.readline().rstrip("\r\n").split("\t")
+    return {"RDP", "RVAF"}.issubset(header)
+
+
+def build_rna_reference_set(dna_filtered   : dict[str, pl.DataFrame],
+                            rna_assessable : dict[str, pl.DataFrame]) -> dict[str, pl.DataFrame]:
+    """
+    RNA reference set: per sample, the variants that are DNA-rare in that same
+    sample and had enough RNA depth to be assessed.
+
+    The DNA reference set answers "which variants look rare in this sample?".
+    Restricting it to RNA-assessable variants keeps the RNA arm focused: only
+    variants that were actually covered in the sample's own RNA can be checked
+    for cross-sample sharing on the RNA side.
+
+    Parameters
+    ----------
+    dna_filtered : dict[sample_id] → DataFrame of DNA variants passing VAF_th
+    rna_assessable : dict[sample_id] → DataFrame of RNA variants with
+        RDP >= RDP_th and a present RVAF (0 allowed: assessed, not expressed)
+
+    Returns
+    -------
+    dict[sample_id] → DataFrame with the RNA rows of that sample's DNA-rare variants
+    """
+    reference: dict[str, pl.DataFrame] = {}
+
+    for sample_id, rna_df in rna_assessable.items():
+        dna_df = dna_filtered.get(sample_id)
+        if dna_df is None or dna_df.is_empty():
+            reference[sample_id] = rna_df.clear()
+            continue
+
+        rare_variants = set(dna_df["GENOMIC_CHANGE"].to_list())
+        reference[sample_id] = rna_df.filter(
+            pl.col("GENOMIC_CHANGE").is_in(rare_variants)
+        )
+
+    return reference
 
 
 def build_cross_reference_table(filtered : dict[str, pl.DataFrame],
@@ -274,36 +359,48 @@ def build_intersection_matrix(filtered: dict[str, pl.DataFrame],
                               complete: dict[str, pl.DataFrame]) -> pl.DataFrame:
     """
     Build a sample × sample integer matrix of variant presence counts.
-    
-    Reference set (rows): variants from filtered data (VAF_th applied)
-    Query set (columns): variants from complete data (no VAF_th)
-    
-    Diagonal: count of filtered variants in that sample
-    Off-diagonal[ref, query]: count of ref's filtered variants found in query's complete data
+
+    Reference set (rows): variants from filtered data (threshold applied)
+    Query set (columns): variants from complete data
+
+    Diagonal: size of that sample's reference set, so the diagonal always
+    matches the corresponding bar in the barplot. Off-diagonal
+    [ref, query]: how many of ref's reference variants are present in query's
+    complete data.
+
+    The diagonal is reported from the reference set rather than recomputed as an
+    intersection. For DNA the two are identical (the reference set is a subset
+    of that sample's complete data), but for RNA the query set only holds
+    variants detected in RNA (RVAF > 0), so a reference variant covered at
+    RVAF = 0 would otherwise make the diagonal smaller than the bar.
 
     Parameters
     ----------
-    filtered : dict[sample_id] → DataFrame with variants that passed VAF_th per sample
-    complete : dict[sample_id] → DataFrame with all GL_DB variants (no VAF_th)
+    filtered : dict[sample_id] → DataFrame with variants passing the threshold
+    complete : dict[sample_id] → DataFrame with the query set for that sample
     """
     sample_ids = list(filtered.keys())
 
-    data: dict[str, list[int]] = {"sample": sample_ids}  # type: ignore[assignment]
-    
-    for query_id in sample_ids:
-        counts = []
+    reference_sets = {
+        sample_id: set(df["GENOMIC_CHANGE"].to_list()) if not df.is_empty() else set()
+        for sample_id, df in filtered.items()
+    }
+    query_sets = {
+        sample_id: set(complete[sample_id]["GENOMIC_CHANGE"].to_list())
+                    if not complete[sample_id].is_empty() else set()
+        for sample_id in sample_ids
+    }
 
-        # Count how many of query's filtered variants appear in its own complete data
-        # This is the diagonal of the matrix (self-count)
-        query_variants = set(complete[query_id]["GENOMIC_CHANGE"].to_list()) if not complete[query_id].is_empty() else set()
-        
+    data: dict[str, list[int]] = {"sample": sample_ids}
+
+    for query_id in sample_ids:
+        counts: list[int] = []
         for ref_id in sample_ids:
-            ref_variants = set(filtered[ref_id]["GENOMIC_CHANGE"].to_list()) if not filtered[ref_id].is_empty() else set()
-            
-            # Count how many ref's filtered variants appear in query's complete data
-            # This is the off-diagonal count for (ref, query)
-            counts.append(len(ref_variants & query_variants))
-        
+            if ref_id == query_id:
+                # Self-count = reference-set size (see docstring)
+                counts.append(len(reference_sets[ref_id]))
+            else:
+                counts.append(len(reference_sets[ref_id] & query_sets[query_id]))
         data[query_id] = counts
 
     return pl.DataFrame(data)
@@ -411,35 +508,79 @@ _SEQUENTIAL_BLUES: tuple[str, ...] = (
     "#2171b5",
 )
 
+# Sequential red ramp (ColorBrewer "Reds", 7 classes) for the RNA figures. It
+# runs lighter and wider than the blue ramp so RNA frequencies with different
+# dynamic ranges still separate visually; 0 is anchored at pure white.
+_SEQUENTIAL_REDS: tuple[str, ...] = (
+    "#fee5d9",
+    "#fcbba1",
+    "#fc9272",
+    "#fb6a4a",
+    "#ef3b2c",
+    "#cb181d",
+)
 
-def _blue_ramp_zero_white():
+
+def _contrasting_text_colour(cmap, position: float) -> str:
     """
-    Custom sequential blue colormap with a pure-white low end.
+    Pick black or white text for the fill colour at ``position`` (0–1 of the scale).
 
-    A value of 0 maps to pure white (absent / no signal) and positive values
-    ramp through the ColorBrewer Blues tones, reaching #2171b5 at the maximum.
-    Remapping the low end to white makes zero-count cells unambiguous while
-    keeping a perceptually even, publication-quality blue ramp.
+    Uses WCAG relative luminance so the choice follows the actual palette rather
+    than a hard-coded threshold: light fills get charcoal text, dark fills get
+    white. Keeps annotations legible for both the blue DNA and red RNA ramps.
+    """
+    r, g, b = cmap(position)[:3]
+
+    def _linearise(channel: float) -> float:
+        return channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+
+    luminance = 0.2126 * _linearise(r) + 0.7152 * _linearise(g) + 0.0722 * _linearise(b)
+    # Contrast against black is (L + 0.05) / 0.05; against white 1.05 / (L + 0.05).
+    # The two cross at L ≈ 0.18, where both reach ≈ 4.6:1.
+    return "white" if luminance < 0.18 else "#1a1a1a"
+
+
+def _ramp_zero_white(tones: tuple[str, ...], name: str):
+    """
+    Build a sequential colormap with pure white at 0 and ``tones[-1]`` at the max.
+
+    Prepend white to the palette so that a value of 0 (absent / no signal) is
+    strictly white, then step through the supplied tones up to the maximum.
+
+    Parameters
+    ----------
+    tones : tuple[str, ...]
+        Sequential palette, lightest first.
+    name : str
+        Registered colormap name.
 
     Returns
     -------
     matplotlib.colors.LinearSegmentedColormap
-        Colormap anchored at white with six evenly spaced blue tones.
     """
     from matplotlib.colors import LinearSegmentedColormap
 
-    return LinearSegmentedColormap.from_list(
-        "blue_ramp_zero_white",
-        ("#ffffff",) + _SEQUENTIAL_BLUES,
-        N=256,
-    )
+    return LinearSegmentedColormap.from_list(name, ("#ffffff",) + tones, N=256)
+
+
+def _blue_ramp_zero_white():
+    """Blue sequential colormap for DNA allele frequencies; 0 is pure white."""
+    return _ramp_zero_white(_SEQUENTIAL_BLUES, "blue_ramp_zero_white")
+
+
+def _red_ramp_zero_white():
+    """Red sequential colormap for RNA allele frequencies; 0 is pure white."""
+    return _ramp_zero_white(_SEQUENTIAL_REDS, "red_ramp_zero_white")
 
 
 def plot_intersection_heatmap(matrix        : pl.DataFrame,
                               sample_counts : dict[str, int],
                               output_path   : Path,
                               vaf_th        : float,
-                              alias         : str) -> None:
+                              alias         : str,
+                              cmap          = None,
+                              title         : str | None = None,
+                              bar_color     : str | None = None) -> None:
     """
     Composite figure: barplot of per-sample rare variant counts (top panel) and
     pairwise intersection heatmap (bottom panel).
@@ -447,7 +588,28 @@ def plot_intersection_heatmap(matrix        : pl.DataFrame,
     Displays the full asymmetric matrix (rows=reference, columns=query) to show
     contamination flow in both directions. Built with matplotlib for vector PDF output.
     Aesthetics follow plotnine / ggplot2 conventions: white panel background,
-    light grid lines, white-to-blue continuous fill scale.
+    light grid lines, white-to-colour continuous fill scale.
+
+    Parameters
+    ----------
+    matrix : pl.DataFrame
+        Intersection count matrix with a "sample" column plus one column per sample.
+    sample_counts : dict[str, int]
+        Reference-set size per sample, shown as the top barplot.
+    output_path : Path
+        Destination PDF.
+    vaf_th : float
+        Threshold used for the reference set; only used in the default title.
+    alias : str
+        Run label used in the default title.
+    cmap : matplotlib.colors.Colormap | None
+        Fill scale. Defaults to the blue DNA ramp; pass ``_red_ramp_zero_white()``
+        for the RNA figure.
+    title : str | None
+        Full figure title. Defaults to "{alias} — GL_DB variants (AF ≤ {vaf_th})".
+    bar_color : str | None
+        Colour of the top barplot. Defaults to the darkest tone of ``cmap``, so
+        the bars match the figure hue (blue for DNA, red for RNA).
     """
     import matplotlib.pyplot as plt
     plt.switch_backend("Agg")
@@ -476,8 +638,8 @@ def plot_intersection_heatmap(matrix        : pl.DataFrame,
     # Use fixed cap of 50 for good color differentiation; values > 50 saturate to darkest blue
     vmax = max(50, off_diag_values.max()) if len(off_diag_values) > 0 else 50
 
-    # Custom blue ramp anchored at pure white so 0 counts read as no signal
-    cmap = _blue_ramp_zero_white()
+    # Custom sequential ramp anchored at pure white so 0 counts read as no signal
+    cmap = cmap if cmap is not None else _blue_ramp_zero_white()
 
     # Figure geometry scales with sample count
     fig_w = max(8.0, n * 2.0)
@@ -493,10 +655,13 @@ def plot_intersection_heatmap(matrix        : pl.DataFrame,
     ax_heat = fig.add_subplot(gs[1], sharex=ax_bar)
 
     # ── Barplot ──────────────────────────────────────────────────────────────
+    # Bars follow the figure hue: darkest tone of the ramp (blue DNA / red RNA)
+    if bar_color is None:
+        bar_color = cmap(1.0)
     x_pos = np.arange(n)
-    bars  = ax_bar.bar(x_pos, counts, color="#1565C0", alpha=0.85, width=0.65,
+    bars  = ax_bar.bar(x_pos, counts, color=bar_color, alpha=0.85, width=0.65,
                        zorder=3)
-    y_nudge = max(counts) * 0.025
+    y_nudge = max(counts, default=0) * 0.025
     for bar, count in zip(bars, counts):
         ax_bar.text(
             bar.get_x() + bar.get_width() / 2,
@@ -505,12 +670,13 @@ def plot_intersection_heatmap(matrix        : pl.DataFrame,
             ha="center", va="bottom", fontsize=8.5, color="#1a1a1a",
         )
     ax_bar.set_xlim(-0.5, n - 0.5)
-    ax_bar.set_ylim(0, max(counts) * 1.15)
+    ax_bar.set_ylim(0, max(max(counts, default=0), 1) * 1.15)
     ax_bar.set_xticks([])
     ax_bar.tick_params(labelbottom=False)
     ax_bar.set_ylabel("Variant count", fontsize=10)
+    # Default title keeps the DNA wording; the RNA figure passes its own title.
     ax_bar.set_title(
-        f"{alias} — GL_DB variants (AF ≤ {vaf_th})",
+        title if title is not None else f"{alias} — GL_DB variants (AF ≤ {vaf_th})",
         fontsize=14, pad=12, loc="center", fontweight="bold",
     )
     ax_bar.spines[["top", "right"]].set_visible(False)
@@ -549,12 +715,12 @@ def plot_intersection_heatmap(matrix        : pl.DataFrame,
                     fontsize=10, fontweight="bold", color="#1a1a1a",
                 )
             else:
-                # Off-diagonal: standard adaptive text for contamination signals
-                brightness = mat[i, j] / vmax if vmax > 0 else 0
-                tc = "white" if brightness > 0.9 else "#1a1a1a"
+                # Off-diagonal: adaptive text colour driven by the fill luminance
+                position = mat[i, j] / vmax if vmax > 0 else 0.0
                 ax_heat.text(
                     j, i, str(int(mat[i, j])),
-                    ha="center", va="center", fontsize=8.5, color=tc,
+                    ha="center", va="center", fontsize=8.5,
+                    color=_contrasting_text_colour(cmap, position),
                 )
 
     ax_heat.set_xticks(x_pos)
@@ -588,7 +754,10 @@ def plot_variant_sample_heatmap(vaf_data       : dict[str, dict[str, float]],
                                 sample_order   : list[int],
                                 output_path    : Path,
                                 alias          : str,
-                                filtered_cells : set[tuple[str, str]] | None = None) -> None:
+                                filtered_cells : set[tuple[str, str]] | None = None,
+                                cmap           = None,
+                                value_label    : str = "VAF",
+                                star_note      : str = "passed VAF threshold") -> None:
     """
     Generate a publication-quality VAF heatmap: samples (rows) × variants (columns).
     
@@ -647,6 +816,17 @@ def plot_variant_sample_heatmap(vaf_data       : dict[str, dict[str, float]],
         the cell text will be appended with "*".
         Default: None (no star annotations, treated as empty set).
 
+    cmap : matplotlib.colors.Colormap | None, optional
+        Cell fill scale. Defaults to the blue DNA ramp; pass
+        ``_red_ramp_zero_white()`` for the RNA figure.
+
+    value_label : str, optional
+        Name of the encoded quantity, used in the title and colourbar
+        ("VAF" for DNA, "RNA VAF" for RNA).
+
+    star_note : str, optional
+        Explanation of the "*" marker shown in the title.
+
     Returns
     -------
     None
@@ -685,9 +865,10 @@ def plot_variant_sample_heatmap(vaf_data       : dict[str, dict[str, float]],
                                 constrained_layout=True)
 
     # ── Heatmap — aspect="equal" enforces square cells ────────────────────
-    # Custom blue ramp anchored at white: VAF = 0 (variant absent) is pure white.
+    # Custom sequential ramp anchored at white: value 0 (variant absent) is white.
+    cmap = cmap if cmap is not None else _blue_ramp_zero_white()
     im = ax_heat.imshow(
-        vaf_matrix, cmap=_blue_ramp_zero_white(), vmin=0, vmax=1,
+        vaf_matrix, cmap=cmap, vmin=0, vmax=1,
         aspect="equal", interpolation="nearest",
     )
 
@@ -696,14 +877,12 @@ def plot_variant_sample_heatmap(vaf_data       : dict[str, dict[str, float]],
         for j in range(n_variants):
             vaf = vaf_matrix[i, j]
             if vaf > 0.0:
-                # The capped palette stays light until the top of the scale,
-                # so only the darkest cells need white text.
-                text_color = "white" if vaf > 0.9 else "black"
                 variant    = reordered_variants[j]
                 sample     = reordered_samples[i]
                 star       = "*" if (variant, sample) in filtered_cells else ""
                 ax_heat.text(j, i, f"{vaf:.2f}{star}", ha="center", va="center",
-                             color=text_color, fontsize=6, weight="bold")
+                             color=_contrasting_text_colour(cmap, vaf),
+                             fontsize=6, weight="bold")
 
     # Axis labels and ticks
     ax_heat.set_xticks(np.arange(n_variants))
@@ -723,19 +902,106 @@ def plot_variant_sample_heatmap(vaf_data       : dict[str, dict[str, float]],
 
     # Colorbar
     cbar = plt.colorbar(im, ax=ax_heat, fraction=0.046, pad=0.04, shrink=0.5)
-    cbar.set_label("VAF", fontsize=10, fontweight="bold")
+    cbar.set_label(value_label, fontsize=10, fontweight="bold")
     cbar.ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda x, p: f"{x:.2f}"))
 
     # Title
     title = (
-        f"{alias} — GL_DB Variant VAF Matrix\n"
-        f"Shared variants only (≥2 samples)   |   * : passed VAF threshold"
+        f"{alias} — GL_DB Variant {value_label} Matrix\n"
+        f"Shared variants only (≥2 samples)   |   * : {star_note}"
     )
     fig.suptitle(title, fontsize=10, fontweight="bold")
 
     fig.savefig(output_path, bbox_inches="tight", dpi=150, facecolor="white")
     plt.close(fig)
     print(f"; Variant-sample VAF heatmap saved to: {output_path}")
+
+
+def analyse_rna(pcgr_files   : dict[str, Path],
+                dna_filtered : dict[str, pl.DataFrame],
+                output_dir   : Path,
+                alias        : str,
+                vaf_th       : float,
+                rdp_th       : int) -> None:
+    """
+    RNA arm of the analysis: repeat the cross-reference using RVAF instead of
+    AF_TUMOR, restricted to variants with sufficient RNA read depth.
+
+    Variant sets
+    ------------
+    RNA assessable : RDP >= rdp_th and RVAF present (0 allowed: covered but
+                     no alt reads observed)
+    RNA reference  : the sample's DNA-rare variants (AF_TUMOR <= vaf_th) that are
+                     also RNA assessable in that same sample
+    RNA query      : RNA assessable variants with RVAF > 0, i.e. variants that
+                     were actually detected in that sample's RNA
+
+    A non-zero off-diagonal cell therefore means: a variant that is rare in the
+    reference sample's DNA was detected in the query sample's RNA, which is the
+    RNA confirmation of a shared/contaminating haplotype. The diagonal is the
+    reference-set size (the bar count), not the number of variants detected in
+    that sample's own RNA.
+
+    Writes the same four outputs as the DNA arm, with an ``_RNA`` infix and a
+    red colour ramp.
+    """
+    print("; RNA cross-reference: DNA-rare variants (AF ≤ "
+          f"{vaf_th}, RDP ≥ {rdp_th}) found in other samples' RNA")
+
+    rna_assessable = {
+        sample_id: load_gl_db_variants(path, value_col="RVAF", min_depth=rdp_th)
+        for sample_id, path in pcgr_files.items()
+    }
+    rna_reference = build_rna_reference_set(dna_filtered, rna_assessable)
+    rna_complete  = {
+        sample_id: df.filter(pl.col("AF_TUMOR") > 0)
+        for sample_id, df in rna_assessable.items()
+    }
+
+    # Tables
+    rna_xref = build_cross_reference_table(rna_reference, rna_complete)
+    rna_xref_path = output_dir / f"{alias}_GL_DB_RNA_cross_reference_table.tsv"
+    rna_xref.write_csv(rna_xref_path, separator="\t")
+    print(f"; RNA cross-reference table: {rna_xref_path}")
+
+    rna_matrix = build_intersection_matrix(rna_reference, rna_complete)
+    rna_matrix_path = output_dir / f"{alias}_GL_DB_RNA_intersection_matrix.tsv"
+    rna_matrix.write_csv(rna_matrix_path, separator="\t")
+    print(f"RNA intersection matrix: {rna_matrix_path}")
+
+    # Intersection figure (barplot + asymmetric matrix)
+    rna_counts = {sample_id: df.height for sample_id, df in rna_reference.items()}
+    plot_intersection_heatmap(
+        rna_matrix, rna_counts,
+        output_dir / f"{alias}_GL_DB_RNA_intersection_heatmap.pdf",
+        vaf_th, alias,
+        cmap=_red_ramp_zero_white(),
+        # Vivid red for the bars: the darkest ramp tone reads almost black
+        bar_color=_SEQUENTIAL_REDS[-2],
+        title=(f"{alias} — GL_DB variants in RNA "
+               f"(DNA AF ≤ {vaf_th}, RDP ≥ {rdp_th})"),
+    )
+
+    # Variant × sample RVAF heatmap
+    variant_ids, sample_ids, rvaf_data, filtered_cells = build_overlap_vaf_matrix(
+        rna_reference, rna_complete
+    )
+    print(f"Relevant RNA overlap variants: {len(variant_ids)}")
+
+    if len(variant_ids) < 2:
+        print(f"[INFO] Found {len(variant_ids)} relevant RNA variant(s); "
+              "minimum 2 required. Skipping RNA VAF heatmap.")
+        return
+
+    variant_order, sample_order = cluster_vaf_matrix(rvaf_data, variant_ids, sample_ids)
+    plot_variant_sample_heatmap(
+        rvaf_data, variant_ids, sample_ids, variant_order, sample_order,
+        output_dir / f"{alias}_GL_DB_RNA_variant_sample_heatmap.pdf", alias,
+        filtered_cells,
+        cmap=_red_ramp_zero_white(),
+        value_label="RNA VAF",
+        star_note="DNA-rare in this sample (RNA-assessable)",
+    )
 
 
 # ----------- #
@@ -828,6 +1094,18 @@ def main() -> None:
                                     variant_order, sample_order,
                                     vaf_heatmap_path, args.alias,
                                     filtered_cells)
+
+    # ------------------------------------------------------------- #
+    # Steps 7-9: RNA arm — is the same signal detected in the RNA?  #
+    # ------------------------------------------------------------- #
+    missing_rna = [sid for sid, path in pcgr_files.items()
+                   if not tsv_has_rna_columns(path)]
+    if missing_rna:
+        print(f"[INFO] RDP/RVAF columns missing for {', '.join(missing_rna)}; "
+              "skipping RNA analysis.")
+    else:
+        analyse_rna(pcgr_files, filtered, output_dir,
+                    args.alias, args.VAF_th, args.RDP_th)
 
 if __name__ == "__main__":
     main()
