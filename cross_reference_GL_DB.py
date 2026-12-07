@@ -28,11 +28,11 @@ Usage
 
 Outputs (written to output_dir, default: TSOPPI_folder)
 -------------------------------------------------------
-    {run}_GL_DB_cross_reference_table.tsv   long-format shared-variant table
-    {run}_GL_DB_intersection_matrix.tsv     N x N count matrix
-    {run}_GL_DB_intersection_heatmap.pdf    barplot + intersection heatmap
-    {run}_GL_DB_variant_sample_heatmap.pdf  VAF heatmap (overlap variants only)
-    {sample}_GL_DB_filtered_variants.tsv    per-sample filtered tables (--tmp)
+    {alias}_GL_DB_cross_reference_table.tsv   long-format shared-variant table
+    {alias}_GL_DB_intersection_matrix.tsv     N x N count matrix
+    {alias}_GL_DB_intersection_heatmap.pdf    barplot + intersection heatmap
+    {alias}_GL_DB_variant_sample_heatmap.pdf  VAF heatmap (overlap variants only)
+    {sample}_GL_DB_filtered_variants.tsv      per-sample filtered tables (--tmp)
 """
 import argparse
 import sys
@@ -399,6 +399,42 @@ def cluster_vaf_matrix(vaf_data    : dict[str, dict[str, float]],
 # Visualisation #
 # ------------- #
 
+# Sequential blue ramp (ColorBrewer "Blues", 6 classes). The darkest tone is
+# deliberately capped at #2171b5 so high values stay readable instead of
+# saturating to near-black.
+_SEQUENTIAL_BLUES: tuple[str, ...] = (
+    "#eff3ff",
+    "#c6dbef",
+    "#9ecae1",
+    "#6baed6",
+    "#4292c6",
+    "#2171b5",
+)
+
+
+def _blue_ramp_zero_white():
+    """
+    Custom sequential blue colormap with a pure-white low end.
+
+    A value of 0 maps to pure white (absent / no signal) and positive values
+    ramp through the ColorBrewer Blues tones, reaching #2171b5 at the maximum.
+    Remapping the low end to white makes zero-count cells unambiguous while
+    keeping a perceptually even, publication-quality blue ramp.
+
+    Returns
+    -------
+    matplotlib.colors.LinearSegmentedColormap
+        Colormap anchored at white with six evenly spaced blue tones.
+    """
+    from matplotlib.colors import LinearSegmentedColormap
+
+    return LinearSegmentedColormap.from_list(
+        "blue_ramp_zero_white",
+        ("#ffffff",) + _SEQUENTIAL_BLUES,
+        N=256,
+    )
+
+
 def plot_intersection_heatmap(matrix        : pl.DataFrame,
                               sample_counts : dict[str, int],
                               output_path   : Path,
@@ -440,8 +476,8 @@ def plot_intersection_heatmap(matrix        : pl.DataFrame,
     # Use fixed cap of 50 for good color differentiation; values > 50 saturate to darkest blue
     vmax = max(50, off_diag_values.max()) if len(off_diag_values) > 0 else 50
 
-    # Use ColorBrewer Blues: perceptually uniform, publication-quality palette
-    cmap = plt.cm.Blues
+    # Custom blue ramp anchored at pure white so 0 counts read as no signal
+    cmap = _blue_ramp_zero_white()
 
     # Figure geometry scales with sample count
     fig_w = max(8.0, n * 2.0)
@@ -490,13 +526,15 @@ def plot_intersection_heatmap(matrix        : pl.DataFrame,
         mat, cmap=cmap, vmin=0, vmax=vmax,
         aspect="auto", interpolation="nearest",
     )
-    # Manually set diagonal cells to white with neutral grey background for visual distinction
-    # This highlights diagonal (self-counts) without visual clutter
+    # Mark diagonal (self-counts) with a neutral grey background for visual
+    # distinction. Cells with a count of 0 stay white, consistent with the
+    # "zero means no signal" colour encoding.
     for i in range(n):
-        ax_heat.add_patch(
-            plt.Rectangle((i - 0.5, i - 0.5), 1, 1, 
-                         facecolor="#d2cece", edgecolor="none", zorder=1)
-        )
+        if mat[i, i] > 0:
+            ax_heat.add_patch(
+                plt.Rectangle((i - 0.5, i - 0.5), 1, 1,
+                              facecolor="#d2cece", edgecolor="none", zorder=1)
+            )
     # Cell text with adaptive colour (white on dark cells, charcoal on light)
     # Diagonal cells: bold, larger font (self-counts); off-diagonal: standard adaptive text
     for i in range(n):
@@ -513,7 +551,7 @@ def plot_intersection_heatmap(matrix        : pl.DataFrame,
             else:
                 # Off-diagonal: standard adaptive text for contamination signals
                 brightness = mat[i, j] / vmax if vmax > 0 else 0
-                tc = "white" if brightness > 0.55 else "#1a1a1a"
+                tc = "white" if brightness > 0.9 else "#1a1a1a"
                 ax_heat.text(
                     j, i, str(int(mat[i, j])),
                     ha="center", va="center", fontsize=8.5, color=tc,
@@ -558,8 +596,9 @@ def plot_variant_sample_heatmap(vaf_data       : dict[str, dict[str, float]],
     hierarchical clustering (Ward linkage, Euclidean distance) on both axes.
     Restricted to "relevant" variants (passed VAF_th in ≥1 sample AND appear in 
     another sample). Uses ColorBrewer Blues palette (white=0, dark blue=high VAF).
-    Cell text: "{vaf:.2f}*" format (star if filtered_cells), adaptive color,
-    zero cells masked white. Output: vector PDF (dpi=150).
+    Cell text: "{vaf:.2f}*" format (star if filtered_cells), adaptive colour.
+    VAF = 0 (variant absent in that sample) renders strictly white. Output:
+    vector PDF (dpi=150).
 
     Parameters
     ----------
@@ -618,10 +657,7 @@ def plot_variant_sample_heatmap(vaf_data       : dict[str, dict[str, float]],
     if filtered_cells is None:
         filtered_cells = set()
 
-    import matplotlib.gridspec as gridspec
     import matplotlib.pyplot as plt
-    from matplotlib.lines import Line2D
-    from matplotlib.patches import Rectangle
     import numpy as np
 
     plt.switch_backend("Agg")
@@ -638,83 +674,31 @@ def plot_variant_sample_heatmap(vaf_data       : dict[str, dict[str, float]],
         dtype=float,
     )
 
-    # Figure geometry — slightly larger cells for a taller heatmap; dot strip stays compact
+    # Figure geometry — square cells drive the panel size
     cell_in = max(0.5, min(1.2, 12.0 / max(n_variants, 1)))
-    dot_h   = 1.0          # compact dot strip
     heat_h  = n_samples * cell_in
 
     fig_w = max(12.0, n_variants * cell_in + 5.0)   # 5.0 for y-labels + colorbar
-    fig_h = max(8.0,  heat_h + dot_h + 3.5)         # 3.5 for title + x-labels
+    fig_h = max(4.0,  heat_h + 2.5)                 # 2.5 for title + x-labels
 
-    # constrained_layout respects aspect="equal" in imshow and avoids overlap
-    fig = plt.figure(figsize=(fig_w, fig_h), facecolor="white", constrained_layout=True)
-    gs  = gridspec.GridSpec(2, 1, figure=fig, height_ratios=[dot_h, heat_h], hspace=0.0)
-    ax_dot  = fig.add_subplot(gs[0])
-    ax_heat = fig.add_subplot(gs[1], sharex=ax_dot)
-
-    # ── Dotplot: per-variant VAF distribution across samples ──────────────
-    # Each x-position is a variant column (x-axis shared with heatmap).
-    # Y-axis is VAF (0 – 1). One dot per sample with VAF > 0.
-    # Red dot: (variant, sample) passed VAF_th; dark grey: present but not filtered.
-    # Alternating column background: white / light-grey for readability.
-    for j in range(n_variants):
-        if j % 2 == 1:
-            ax_dot.axvspan(j - 0.5, j + 0.5, facecolor="#f0f0f0", zorder=0)
-
-    for j, variant in enumerate(reordered_variants):
-        for sample in reordered_samples:
-            vaf = vaf_data[variant][sample]
-            if vaf > 0.0:
-                color = "#721010" if (variant, sample) in filtered_cells else "#767575"
-                ax_dot.scatter(j, vaf, color=color, s=35, alpha=0.85,
-                               edgecolors="none", zorder=3, clip_on=True)
-
-    for y_ref in (0.0, 0.5, 1.0):
-        ax_dot.axhline(y_ref, color="#cccccc", linewidth=0.6, zorder=1)
-
-    ax_dot.set_xlim(-0.5, n_variants - 0.5)
-    ax_dot.set_ylim(-0.05, 1.05)
-    ax_dot.set_yticks([0.0, 0.5, 1.0])
-    ax_dot.set_yticklabels(["0", "0.5", "1"], fontsize=8)
-    ax_dot.set_ylabel("VAF", fontsize=9)
-    ax_dot.set_xticks(np.arange(n_variants))
-    ax_dot.set_xticklabels(reordered_variants, rotation=45, ha="right", fontsize=7)
-    ax_dot.tick_params(length=0)
-    ax_dot.spines[["top", "right", "bottom"]].set_visible(False)
-    ax_dot.spines["left"].set_linewidth(0.8)
-
-    # Legend inside ax_dot (upper-right corner) so it does not displace the colorbar
-    legend_elements = [
-        Line2D([0], [0], marker="o", color="w", markerfacecolor="#D32F2F",
-               markersize=8, label="Passed VAF threshold"),
-        Line2D([0], [0], marker="o", color="w", markerfacecolor="#424242",
-               markersize=8, label="Present — not filtered"),
-    ]
-    ax_dot.legend(handles=legend_elements, loc="upper right",
-                  fontsize=8, frameon=False, ncol=1)
+    fig, ax_heat = plt.subplots(figsize=(fig_w, fig_h), facecolor="white",
+                                constrained_layout=True)
 
     # ── Heatmap — aspect="equal" enforces square cells ────────────────────
-    cmap = plt.cm.Blues
-    im   = ax_heat.imshow(
-        vaf_matrix, cmap=cmap, vmin=0, vmax=1,
+    # Custom blue ramp anchored at white: VAF = 0 (variant absent) is pure white.
+    im = ax_heat.imshow(
+        vaf_matrix, cmap=_blue_ramp_zero_white(), vmin=0, vmax=1,
         aspect="equal", interpolation="nearest",
     )
-
-    # White rectangles over VAF=0 cells
-    for i in range(n_samples):
-        for j in range(n_variants):
-            if vaf_matrix[i, j] == 0.0:
-                ax_heat.add_patch(
-                    Rectangle((j - 0.5, i - 0.5), 1, 1,
-                              fill=True, facecolor="white", edgecolor="none")
-                )
 
     # Cell text: "{vaf:.2f}" with optional "*" suffix; adaptive color
     for i in range(n_samples):
         for j in range(n_variants):
             vaf = vaf_matrix[i, j]
             if vaf > 0.0:
-                text_color = "white" if vaf > 0.5 else "black"
+                # The capped palette stays light until the top of the scale,
+                # so only the darkest cells need white text.
+                text_color = "white" if vaf > 0.9 else "black"
                 variant    = reordered_variants[j]
                 sample     = reordered_samples[i]
                 star       = "*" if (variant, sample) in filtered_cells else ""
