@@ -28,11 +28,11 @@ The intersection matrix counts how many reference-set variants from each sample 
 
 Steps 1–5 describe the DNA analysis and never look at RNA. When the input file also carry the `RDP` and `RVAF` columns, the same cross-reference is repeated on RNA data so you can check whether a DNA contamination signal is also visible at the transcript level:
 
-6. Builds an **RNA reference set** per sample: the sample's DNA-rare variants that also have RNA read depth `RDP` ≥ `--RDP_th`. Variants below that depth are dropped, because an RNA VAF computed on a handful of reads carries no information.
-7. Builds an **RNA query set** per sample: variants with `RDP` ≥ `--RDP_th` **and** `RVAF` > 0, i.e. variants actually detected in that sample's RNA.
+6. Keeps, per sample, the **RNA-observable** variants: `RDP` ≥ `--RDP_th` **and** `RVAF` > 0. A region covered with `RVAF = 0` is dropped — the region has reads, but the variant itself has no signal, so a zero would be misleading.
+7. Builds the **RNA reference set** as the sample's DNA-rare variants that are RNA-observable, and uses the same observable set as the query set.
 8. Repeats the cross-reference and writes the same two tables and two figures with an `_RNA` suffix, using `RVAF` in place of `AF_TUMOR`.
 
-A zero off-diagonal RNA cell means the variant was not detected in that sample's RNA despite adequate depth. If the input lack the RNA columns, this step is skipped with a message.
+A zero off-diagonal RNA cell means the variant was not observed in that sample's RNA. If the input lack the RNA columns, this step is skipped with a message.
 
 
 ## Installation
@@ -130,7 +130,7 @@ A two-panel figure sharing the sample axis.
 | Rows | Reference sample (the sample supplying the rare variants) |
 | Columns | Query sample (the sample being searched) |
 | Cell `[i, j]` | Number of sample i's reference-set variants also found, at any VAF, in sample j's complete GL_DB data |
-| Diagonal (grey) | Size of that sample's reference set, so it always equals the bar above |
+| Diagonal (grey) | Size of that sample's reference set, so it always equals the bar above; always shaded grey, including when the value is 0 |
 
 Reading notes:
 
@@ -160,10 +160,10 @@ Reading notes:
 
 Same layout as the DNA figure, drawn with the red scale.
 
-- **Top bar**: number of DNA-rare variants in that sample with `RDP` ≥ `--RDP_th`, i.e. the RNA reference set — the DNA candidate signals that could actually be assessed in RNA.
+- **Top bar**: number of DNA-rare variants in that sample that are RNA-observable (`RDP` ≥ `--RDP_th` and `RVAF` > 0) — the DNA candidate signals that carry an RNA measurement.
 - **Diagonal**: that same reference-set size, so bar and diagonal always agree. It is not a count of variants detected in the sample's own RNA.
-- **Off-diagonal `[i, j]`**: how many of sample i's DNA-rare, RNA-assessable variants were detected (`RVAF` > 0, `RDP` ≥ `--RDP_th`) in sample j's RNA.
-- A variant that is covered in RNA but shows `RVAF = 0` is still part of the reference set (it is assessable), yet it never counts as a hit in another sample.
+- **Off-diagonal `[i, j]`**: how many of sample i's DNA-rare, RNA-observable variants were also observed in sample j's RNA.
+- Variants covered in RNA but showing `RVAF = 0` are discarded before the analysis: the region has reads, the variant does not, so there is nothing to report.
 
 ### `{alias}_GL_DB_RNA_variant_sample_heatmap.pdf` — RNA variant × sample heatmap
 
@@ -174,12 +174,12 @@ Same layout as the DNA variant heatmap, but every cell holds `RVAF`, not `AF_TUM
 | Rows | Samples |
 | Columns | RNA overlap variants |
 | Cell `[i, j]` | `RVAF` of variant j in sample i, after the `RDP` ≥ `--RDP_th` filter |
-| Cell text | RNA VAF to two decimals; trailing `*` marks a cell that is DNA-rare and RNA-assessable in that sample |
+| Cell text | RNA VAF to two decimals; trailing `*` marks a cell that is DNA-rare and RNA-observable in that sample |
 
 Reading notes:
 
-- Variants whose RNA depth is below `--RDP_th` are excluded before any `RVAF` is used, so a low-depth RNA call can never appear as a cell value.
-- A `0.00` cell means either that the variant was not detected in that sample's RNA or that it was covered with no alternate reads (`RVAF = 0`). Both are non-detections.
+- Variants with `RDP` below `--RDP_th`, or with `RVAF = 0`, are discarded before any value is used: a low-depth call or a covered-but-negative region never appears as a cell.
+- A `0.00` cell therefore means the variant was not observed in that sample's RNA.
 - The RNA expectation for a DNA contamination signal is a low-but-present `RVAF` in the contaminated sample and a substantially higher `RVAF` in the donor, mirroring the DNA pattern.
 - If the RNA evidence disagrees with DNA, treat the DNA signal with caution: the variant may not be expressed, or the RNA may come from a different tissue state.
 

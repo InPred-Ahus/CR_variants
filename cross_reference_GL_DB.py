@@ -271,7 +271,7 @@ def build_rna_reference_set(dna_filtered   : dict[str, pl.DataFrame],
     ----------
     dna_filtered : dict[sample_id] → DataFrame of DNA variants passing VAF_th
     rna_assessable : dict[sample_id] → DataFrame of RNA variants with
-        RDP >= RDP_th and a present RVAF (0 allowed: assessed, not expressed)
+        RDP >= RDP_th and RVAF > 0 (covered and detected)
 
     Returns
     -------
@@ -692,15 +692,15 @@ def plot_intersection_heatmap(matrix        : pl.DataFrame,
         mat, cmap=cmap, vmin=0, vmax=vmax,
         aspect="auto", interpolation="nearest",
     )
-    # Mark diagonal (self-counts) with a neutral grey background for visual
-    # distinction. Cells with a count of 0 stay white, consistent with the
-    # "zero means no signal" colour encoding.
+    # Mark the diagonal (self-counts) with a neutral grey background so it reads
+    # as a separate reference. The shading is structural: it is drawn for every
+    # diagonal cell, including zeros, so the diagonal never looks like the
+    # "0 = white" off-diagonal cells.
     for i in range(n):
-        if mat[i, i] > 0:
-            ax_heat.add_patch(
-                plt.Rectangle((i - 0.5, i - 0.5), 1, 1,
-                              facecolor="#d2cece", edgecolor="none", zorder=1)
-            )
+        ax_heat.add_patch(
+            plt.Rectangle((i - 0.5, i - 0.5), 1, 1,
+                          facecolor="#d2cece", edgecolor="none", zorder=1)
+        )
     # Cell text with adaptive colour (white on dark cells, charcoal on light)
     # Diagonal cells: bold, larger font (self-counts); off-diagonal: standard adaptive text
     for i in range(n):
@@ -929,42 +929,40 @@ def analyse_rna(pcgr_files   : dict[str, Path],
 
     Variant sets
     ------------
-    RNA assessable : RDP >= rdp_th and RVAF present (0 allowed: covered but
-                     no alt reads observed)
+    RNA observable : RDP >= rdp_th AND RVAF > 0. A region covered at RVAF = 0
+                     holds no signal for the variant itself, so it is discarded
+                     rather than shown as a zero.
     RNA reference  : the sample's DNA-rare variants (AF_TUMOR <= vaf_th) that are
-                     also RNA assessable in that same sample
-    RNA query      : RNA assessable variants with RVAF > 0, i.e. variants that
-                     were actually detected in that sample's RNA
+                     RNA observable in that same sample
+    RNA query      : the same observable set, used as the material to search
 
     A non-zero off-diagonal cell therefore means: a variant that is rare in the
     reference sample's DNA was detected in the query sample's RNA, which is the
     RNA confirmation of a shared/contaminating haplotype. The diagonal is the
-    reference-set size (the bar count), not the number of variants detected in
-    that sample's own RNA.
+    reference-set size, which for RNA also equals the number of reference
+    variants detected in the sample's own RNA (they are all observable).
 
     Writes the same four outputs as the DNA arm, with an ``_RNA`` infix and a
     red colour ramp.
     """
     print("; RNA cross-reference: DNA-rare variants (AF ≤ "
-          f"{vaf_th}, RDP ≥ {rdp_th}) found in other samples' RNA")
+          f"{vaf_th}, RDP ≥ {rdp_th}, RVAF > 0) found in other samples' RNA")
 
-    rna_assessable = {
-        sample_id: load_gl_db_variants(path, value_col="RVAF", min_depth=rdp_th)
+    rna_observable = {
+        sample_id: load_gl_db_variants(
+            path, value_col="RVAF", min_depth=rdp_th, require_positive=True
+        )
         for sample_id, path in pcgr_files.items()
     }
-    rna_reference = build_rna_reference_set(dna_filtered, rna_assessable)
-    rna_complete  = {
-        sample_id: df.filter(pl.col("AF_TUMOR") > 0)
-        for sample_id, df in rna_assessable.items()
-    }
+    rna_reference = build_rna_reference_set(dna_filtered, rna_observable)
 
     # Tables
-    rna_xref = build_cross_reference_table(rna_reference, rna_complete)
+    rna_xref = build_cross_reference_table(rna_reference, rna_observable)
     rna_xref_path = output_dir / f"{alias}_GL_DB_RNA_cross_reference_table.tsv"
     rna_xref.write_csv(rna_xref_path, separator="\t")
     print(f"; RNA cross-reference table: {rna_xref_path}")
 
-    rna_matrix = build_intersection_matrix(rna_reference, rna_complete)
+    rna_matrix = build_intersection_matrix(rna_reference, rna_observable)
     rna_matrix_path = output_dir / f"{alias}_GL_DB_RNA_intersection_matrix.tsv"
     rna_matrix.write_csv(rna_matrix_path, separator="\t")
     print(f"RNA intersection matrix: {rna_matrix_path}")
@@ -984,7 +982,7 @@ def analyse_rna(pcgr_files   : dict[str, Path],
 
     # Variant × sample RVAF heatmap
     variant_ids, sample_ids, rvaf_data, filtered_cells = build_overlap_vaf_matrix(
-        rna_reference, rna_complete
+        rna_reference, rna_observable
     )
     print(f"Relevant RNA overlap variants: {len(variant_ids)}")
 

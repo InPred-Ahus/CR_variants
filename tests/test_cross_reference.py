@@ -170,8 +170,9 @@ def _rna_dataset_as_run_folder(root: Path) -> Path:
     Run folder carrying DNA (AF_TUMOR) and RNA (RDP/RVAF) values for every variant.
 
     Mirrors the in-memory RNA constants: sample A includes a below-depth row
-    (RDP 50) that must be dropped, and V3 in A has RVAF 0.0 (assessed, not
-    expressed) so it stays in the assessable set but not in the query set.
+    (RDP 50) that must be dropped, and V3 in A has RDP 120 with RVAF 0.0, so the
+    region is covered but the variant is not — that row must be discarded and
+    must never surface as a zero in the RNA outputs.
     """
     return _make_run_folder(root, {
         "A": [
@@ -232,13 +233,13 @@ FILTERED: dict[str, pl.DataFrame] = {
     "D": _make_df([]),  # empty sample
 }
 
-# RNA counterpart: AF_TUMOR holds RVAF, restricted to RDP >= 100.
-# V3 in A is covered (RDP 120) but shows no alternate reads (RVAF 0.0), which is
-# a valid observation and must stay in the assessable set.
-RNA_ASSESSABLE: dict[str, pl.DataFrame] = {
+# RNA observable set: AF_TUMOR holds RVAF, restricted to RDP >= 100 and RVAF > 0.
+# V3 in A is covered (RDP 120) but shows no alternate reads (RVAF 0.0): the
+# region is covered, the variant is not, so the row is discarded rather than
+# shown as a zero.
+RNA_OBSERVED: dict[str, pl.DataFrame] = {
     "A": _make_df([
         ("1:g.100A>T",   0.02, "GENE1", "A"),
-        ("3:g.300C>G",   0.00, "GENE3", "A"),
         ("2:g.200G>A",   0.50, "GENE2", "A"),  # DNA-common, not a reference
     ]),
     "B": _make_df([
@@ -253,23 +254,12 @@ RNA_ASSESSABLE: dict[str, pl.DataFrame] = {
     "D": _make_df([]),
 }
 
-# RNA reference set: DNA-rare variants that are RNA-assessable in the same sample
+# RNA reference set: DNA-rare variants that are RNA-observed in the same sample.
+# V3 is absent here: DNA-rare in A, but its RNA observation has RVAF = 0.
 RNA_REFERENCE: dict[str, pl.DataFrame] = {
-    "A": _make_df([("1:g.100A>T", 0.02, "GENE1", "A"), ("3:g.300C>G", 0.0, "GENE3", "A")]),
+    "A": _make_df([("1:g.100A>T", 0.02, "GENE1", "A")]),
     "B": _make_df([("12:g.1200T>C", 0.01, "GENE4", "B")]),
     "C": _make_df([]),
-    "D": _make_df([]),
-}
-
-# RNA query set: assessable variants actually detected in RNA (RVAF > 0)
-RNA_COMPLETE: dict[str, pl.DataFrame] = {
-    "A": _make_df([("1:g.100A>T", 0.02, "GENE1", "A"), ("2:g.200G>A", 0.50, "GENE2", "A")]),
-    "B": _make_df([
-        ("12:g.1200T>C", 0.01, "GENE4", "B"),
-        ("1:g.100A>T",   0.45, "GENE1", "B"),
-        ("2:g.200G>A",   0.20, "GENE2", "B"),
-    ]),
-    "C": _make_df([("3:g.300C>G", 0.30, "GENE3", "C"), ("12:g.1200T>C", 0.60, "GENE4", "C")]),
     "D": _make_df([]),
 }
 
@@ -296,13 +286,13 @@ def overlap_vaf() -> tuple:
 
 @pytest.fixture(scope="module")
 def rna_matrix() -> pl.DataFrame:
-    return build_intersection_matrix(RNA_REFERENCE, RNA_COMPLETE)
+    return build_intersection_matrix(RNA_REFERENCE, RNA_OBSERVED)
 
 
 @pytest.fixture(scope="module")
 def rna_overlap() -> tuple:
     """Returns (variant_ids, sample_ids, rvaf_data, filtered_cells) for RNA."""
-    return build_overlap_vaf_matrix(RNA_REFERENCE, RNA_COMPLETE)
+    return build_overlap_vaf_matrix(RNA_REFERENCE, RNA_OBSERVED)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -777,9 +767,9 @@ def test_load_complete_data_applies_no_threshold(tmp_path: Path) -> None:
 # RNA arm — build_rna_reference_set
 # ─────────────────────────────────────────────────────────────────────────────
 
-def test_rna_reference_is_dna_rare_intersect_assessable() -> None:
-    """The RNA reference set is the DNA-rare set restricted to RNA-assessable variants."""
-    reference = build_rna_reference_set(FILTERED, RNA_ASSESSABLE)
+def test_rna_reference_is_dna_rare_intersect_observed() -> None:
+    """The RNA reference set is the DNA-rare set restricted to RNA-observed variants."""
+    reference = build_rna_reference_set(FILTERED, RNA_OBSERVED)
 
     for sample_id in RNA_REFERENCE:
         assert reference[sample_id].sort("GENOMIC_CHANGE").equals(
@@ -789,7 +779,7 @@ def test_rna_reference_is_dna_rare_intersect_assessable() -> None:
 
 def test_rna_reference_excludes_samples_without_dna_rare_variants() -> None:
     """Samples with an empty DNA reference set contribute no RNA reference variants."""
-    reference = build_rna_reference_set(FILTERED, RNA_ASSESSABLE)
+    reference = build_rna_reference_set(FILTERED, RNA_OBSERVED)
 
     assert reference["C"].is_empty()
     assert reference["D"].is_empty()
@@ -799,7 +789,7 @@ def test_rna_reference_excludes_samples_without_dna_rare_variants() -> None:
 
 def test_rna_reference_handles_sample_missing_from_dna() -> None:
     """A sample present only in the RNA data must not raise a KeyError."""
-    reference = build_rna_reference_set({}, {"S1": RNA_ASSESSABLE["A"]})
+    reference = build_rna_reference_set({}, {"S1": RNA_OBSERVED["A"]})
 
     assert reference["S1"].is_empty()
     assert reference["S1"].columns == _VARIANT_COLS
@@ -810,9 +800,9 @@ def test_rna_reference_handles_sample_missing_from_dna() -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("ref,query,expected", [
-    ("A", "A", 2),  # diag: reference-size (V1, V3), V3 has RVAF 0 but is assessable
+    ("A", "A", 1),  # diag: reference size (V1 only; V3's RNA has RVAF 0)
     ("A", "B", 1),  # V1 found in B's RNA
-    ("A", "C", 1),  # V3 found in C's RNA
+    ("A", "C", 0),  # V1 absent from C's RNA
     ("A", "D", 0),
     ("B", "A", 0),  # V4 absent from A's RNA
     ("B", "B", 1),
@@ -828,15 +818,14 @@ def test_rna_intersection_matrix_cell(
 
 @pytest.mark.parametrize("reference,complete", [
     (FILTERED, COMPLETE),
-    (RNA_REFERENCE, RNA_COMPLETE),
+    (RNA_REFERENCE, RNA_OBSERVED),
 ], ids=["dna", "rna"])
 def test_intersection_diagonal_matches_reference_size(
     reference: dict[str, pl.DataFrame], complete: dict[str, pl.DataFrame]
 ) -> None:
     """
     The diagonal is the reference-set size, so it must always equal the bar count
-    in the barplot. For RNA this holds even when a reference variant has RVAF = 0
-    and therefore never enters the query set.
+    in the barplot.
     """
     matrix = build_intersection_matrix(reference, complete)
 
@@ -847,23 +836,22 @@ def test_intersection_diagonal_matches_reference_size(
 
 def test_rna_xref_rows() -> None:
     """The RNA cross-reference mirrors the DNA logic, using RVAF in the query sample."""
-    xref = build_cross_reference_table(RNA_REFERENCE, RNA_COMPLETE)
+    xref = build_cross_reference_table(RNA_REFERENCE, RNA_OBSERVED)
 
-    assert xref.height == 3
+    assert xref.height == 2
     assert xref.columns == _XREF_COLS
-    assert xref.filter(pl.col("sampleID_reference") == "A").height == 2
+    assert xref.filter(pl.col("sampleID_reference") == "A").height == 1
     assert xref.filter(pl.col("sampleID_reference") == "B").height == 1
 
 
 @pytest.mark.parametrize("variant,ref,query,expected_rvaf", [
     ("1:g.100A>T",   "A", "B", 0.45),
-    ("3:g.300C>G",   "A", "C", 0.30),
     ("12:g.1200T>C", "B", "C", 0.60),
 ])
 def test_rna_xref_carries_query_rvaf(
     variant: str, ref: str, query: str, expected_rvaf: float
 ) -> None:
-    xref = build_cross_reference_table(RNA_REFERENCE, RNA_COMPLETE)
+    xref = build_cross_reference_table(RNA_REFERENCE, RNA_OBSERVED)
     row = xref.filter(
         (pl.col("GENOMIC_CHANGE") == variant)
         & (pl.col("sampleID_reference") == ref)
@@ -874,23 +862,19 @@ def test_rna_xref_carries_query_rvaf(
 
 
 def test_rna_overlap_variants(rna_overlap: tuple) -> None:
-    """Same overlap set as DNA here, because the same variants are shared in RNA."""
+    """Only variants observable in RNA and DNA-rare somewhere are relevant."""
     variant_ids, sample_ids, rvaf_data, _ = rna_overlap
 
-    assert set(variant_ids) == {"1:g.100A>T", "3:g.300C>G", "12:g.1200T>C"}
-    assert set(sample_ids) == set(RNA_COMPLETE.keys())
-    assert len(rvaf_data) == 3
+    assert set(variant_ids) == {"1:g.100A>T", "12:g.1200T>C"}
+    assert set(sample_ids) == set(RNA_OBSERVED.keys())
+    assert len(rvaf_data) == 2
 
 
 @pytest.mark.parametrize("variant,sample,expected_rvaf", [
     ("1:g.100A>T",   "A", 0.02),
     ("1:g.100A>T",   "B", 0.45),
-    ("3:g.300C>G",   "C", 0.30),
     ("12:g.1200T>C", "B", 0.01),
     ("12:g.1200T>C", "C", 0.60),
-    # V3 is RNA-assessable in A but shows RVAF = 0: it is absent from A's query
-    # set, so the matrix reports 0 rather than 0.00 as a detection.
-    ("3:g.300C>G",   "A", 0.0),
     ("1:g.100A>T",   "D", 0.0),
 ])
 def test_rna_vaf_values(
@@ -901,12 +885,10 @@ def test_rna_vaf_values(
 
 
 def test_rna_filtered_cells(rna_overlap: tuple) -> None:
-    """Star cells mark DNA-rare, RNA-assessable variants in the same sample."""
+    """Star cells mark DNA-rare, RNA-observed variants in the same sample."""
     _, _, _, filtered_cells = rna_overlap
 
-    assert filtered_cells == {("1:g.100A>T", "A"),
-                              ("3:g.300C>G", "A"),
-                              ("12:g.1200T>C", "B")}
+    assert filtered_cells == {("1:g.100A>T", "A"), ("12:g.1200T>C", "B")}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -940,16 +922,26 @@ def test_load_rna_depth_threshold(tmp_path: Path, rdp: str, expected_kept: bool)
     assert (df.height == 1) is expected_kept
 
 
-def test_load_rna_keeps_zero_rvaf(tmp_path: Path) -> None:
-    """RVAF = 0 with sufficient depth means 'covered, not expressed' — keep it."""
+def test_rna_zero_rvaf_is_discarded(tmp_path: Path) -> None:
+    """
+    A variant covered in RNA (RDP >= threshold) with RVAF = 0 has no signal for
+    the variant itself, so it must never enter the RNA reference set.
+    """
     path = _write_tiers_tsv(tmp_path / "tiers.tsv", [
         _variant("1:g.1A>T", "0.010", rdp="500", rvaf="0.0"),
+        _variant("1:g.2A>T", "0.010", rdp="500", rvaf="0.20"),
     ])
+    dna_filtered = {"S1": _make_df([
+        ("1:g.1A>T", 0.01, "G1", "S1"),
+        ("1:g.2A>T", 0.01, "G2", "S1"),
+    ])}
+    rna_observed = {"S1": load_gl_db_variants(
+        path, value_col="RVAF", min_depth=100, require_positive=True
+    )}
 
-    df = load_gl_db_variants(path, value_col="RVAF", min_depth=100)
+    reference = build_rna_reference_set(dna_filtered, rna_observed)
 
-    assert df.height == 1
-    assert df["AF_TUMOR"][0] == 0.0
+    assert reference["S1"]["GENOMIC_CHANGE"].to_list() == ["1:g.2A>T"]
 
 
 def test_load_rna_drops_missing_rvaf(tmp_path: Path) -> None:
@@ -1064,7 +1056,9 @@ def test_main_end_to_end_with_rna(tmp_path: Path, monkeypatch) -> None:
     assert rna_matrix.filter(pl.col("sample") == "C").select("A").item() == 0
 
     rna_xref = pl.read_csv(out / "E2E_GL_DB_RNA_cross_reference_table.tsv", separator="\t")
-    assert rna_xref.height == 3
+    # A's V3 is covered in RNA but has RVAF 0, so it is discarded, not reported
+    assert rna_xref.height == 2
+    assert "3:g.300C>G" not in rna_xref["GENOMIC_CHANGE"].to_list()
 
     # RVAF of the query sample is 0.45 for V1 in B — not the DNA AF of 0.60
     row = rna_xref.filter(
