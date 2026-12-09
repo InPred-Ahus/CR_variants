@@ -26,13 +26,22 @@ The intersection matrix counts how many reference-set variants from each sample 
 
 ### RNA check (optional)
 
-Steps 1–5 describe the DNA analysis and never look at RNA. When the input file also carry the `RDP` and `RVAF` columns, the same cross-reference is repeated on RNA data so you can check whether a DNA contamination signal is also visible at the transcript level:
+Steps 1–5 describe the DNA analysis and never look at RNA. With `--RNA`, and provided the input files carry the `RDP` and `RVAF` columns, the same cross-reference is repeated on RNA data so you can check whether a DNA contamination signal is also visible at the transcript level:
 
 6. Keeps, per sample, the **RNA-observable** variants: `RDP` ≥ `--RDP_th` **and** `RVAF` > 0. A region covered with `RVAF = 0` is dropped — the region has reads, but the variant itself has no signal, so a zero would be misleading.
 7. Builds the **RNA reference set** as the sample's DNA-rare variants that are RNA-observable, and uses the same observable set as the query set.
 8. Repeats the cross-reference and writes the same two tables and two figures with an `_RNA` suffix, using `RVAF` in place of `AF_TUMOR`.
 
-A zero off-diagonal RNA cell means the variant was not observed in that sample's RNA. If the input lack the RNA columns, this step is skipped with a message.
+A zero off-diagonal RNA cell means the variant was not observed in that sample's RNA. Without `--RNA`, the RNA arm is not run; with `--RNA` on files that lack the RNA columns, the step is skipped with a message.
+
+### Anonymous sample IDs (optional)
+
+With `--anonym`, every sample ID in the shared outputs — figure axes, table columns and per-sample file names — is replaced by a pseudonym (`ID01`, `ID02`, …), and the mapping is written to `{alias}_sample_id_key.tsv`.
+
+- The pseudonyms are assigned in **shuffled** order, so they do not follow the alphabetical order of the real IDs. Someone holding the cohort list cannot rebuild the mapping from the outputs alone.
+- `--seed INT` makes the shuffle reproducible: the same seed and sample set always give the same pseudonyms. Without `--seed`, a random seed is chosen and printed, so you can record it and repeat the run later.
+- The key table is the only link back to the real IDs and is written into `--output_dir` for convenience. Move it out before sharing the results, and keep it out of git and any published archive.
+- Console output and run logs may still contain real IDs (for example, discovery warnings), so share the output directory rather than the log.
 
 
 ## Installation
@@ -52,7 +61,7 @@ Dependencies: `polars`, `matplotlib`, `numpy`, `scipy`
 uv run pytest tests/ -q
 ```
 
-The suite covers the cross-reference core (reference and query sets, intersection matrix, overlap matrix, clustering), both TSV loaders (threshold boundaries, `NA` handling, RNA depth filter), file discovery, the RNA arm, and end-to-end CLI runs. All fixtures are generated in temporary directories, so no external test data is needed.
+The suite covers the cross-reference core (reference and query sets, intersection matrix, overlap matrix, clustering), both TSV loaders (threshold boundaries, `NA` handling, RNA depth filter), file discovery, the RNA arm, ID anonymisation, and end-to-end CLI runs. All fixtures are generated in temporary directories, so no external test data is needed.
 
 ## Container (for offline / HPC environments)
 
@@ -67,6 +76,8 @@ apptainer run                    \
     -B /path/to/tsoppi_run:/data \
     cr_variants.sif              \
     --TSOPPI_folder /data        \
+    --alias "Cohort_001"         \
+    --RNA                        \
     --output_dir /tmp/output
 ```
 
@@ -79,7 +90,10 @@ uv run cross_reference_GL_DB.py \
     --TSOPPI_folder data/TSO500_postprocessing/251211_NB552811_0117_AHTJM2BGYX \
     --alias "Cohort_001" \
     --VAF_th 0.02 \
+    --RNA \
     --RDP_th 100 \
+    --anonym \
+    --seed 42 \
     --output_dir ./results \
     --tmp
 ```
@@ -91,7 +105,10 @@ uv run cross_reference_GL_DB.py \
 | `--TSOPPI_folder` | required | TSOPPI run folder with per-sample subdirectories. Directories ending in `_metrics_plots` are skipped. |
 | `--alias` | `cross-ref_GL_DB` | Label used in plot titles and output file names. |
 | `--VAF_th` | `0.02` | AF_TUMOR threshold for the reference set. Variants above this value are not used as candidate signals, but are still retrieved as query data from other samples. |
-| `--RDP_th` | `100` | Minimum RNA read depth (`RDP`) for a variant to be assessed in the RNA analysis. Variants below it are dropped before any `RVAF` value is used. Ignored when the TSVs lack the `RDP`/`RVAF` columns. |
+| `--RDP_th` | `100` | Minimum RNA read depth (`RDP`) for a variant to be assessed in the RNA analysis. Variants below it are dropped before any `RVAF` value is used. Only used with `--RNA`. |
+| `--RNA` | off | Also run the RNA analysis on `RVAF`. Requires the `RDP` and `RVAF` columns; skipped with a message otherwise. |
+| `--anonym` | off | Replace sample IDs with pseudonyms (`ID01`, `ID02`, …) in all outputs and write a `sample_id` ↔ `anonymised_id` key table. |
+| `--seed` | (random) | Seed for the anonymisation shuffle. Only used with `--anonym`; makes the pseudonym assignment reproducible. |
 | `--output_dir` | (TSOPPI_folder) | Output directory, created if absent. |
 | `--tmp` | off | Also write per-sample filtered variant tables. |
 
@@ -106,12 +123,13 @@ All written to `--output_dir`.
 | `{alias}_GL_DB_intersection_heatmap.pdf` | Per-sample reference-set size barplot + asymmetric intersection heatmap — see [Plots](#plots) |
 | `{alias}_GL_DB_variant_sample_heatmap.pdf` | Per-sample VAF heatmap of overlap variants, clustered by Ward linkage — see [Plots](#plots) |
 | `{alias}_GL_DB_RNA_cross_reference_table.tsv` | RNA counterpart of the lookup table; the VAF column holds `RVAF` from the query sample |
-| `{alias}_GL_DB_RNA_intersection_matrix.tsv` | RNA counterpart of the count matrix (DNA-rare variants with `RDP` ≥ `--RDP_th`) |
+| `{alias}_GL_DB_RNA_intersection_matrix.tsv` | RNA counterpart of the count matrix (DNA-rare variants with `RDP` ≥ `--RDP_th` and `RVAF` > 0) |
 | `{alias}_GL_DB_RNA_intersection_heatmap.pdf` | RNA barplot + intersection heatmap, red colour scale — see [Plots](#plots) |
 | `{alias}_GL_DB_RNA_variant_sample_heatmap.pdf` | RNA variant × sample heatmap in `RVAF`, red colour scale — see [Plots](#plots) |
 | `{sample}_GL_DB_filtered_variants.tsv` | Per-sample filtered tables (`--tmp` only) |
+| `{alias}_sample_id_key.tsv` | `sample_id` ↔ `anonymised_id` key (`--anonym` only). Keep private. |
 
-The four `_RNA` files are only written when the input contain the `RDP` and `RVAF` columns.
+The four `_RNA` files are only written with `--RNA`, and only when the input files contain the `RDP` and `RVAF` columns. With `--anonym`, `{sample}` in the per-sample file names is the pseudonym.
 
 ## Plots
 
@@ -152,6 +170,7 @@ A heatmap of individual variants, showing the VAF of shared variants across samp
 Reading notes:
 
 - Only **overlap variants** are shown: variants that passed `--VAF_th` in at least one sample *and* were detected in at least one other sample. Variants confined to a single sample are omitted because they carry no cross-sample signal.
+- The number of starred cells in a row is therefore at most that row's diagonal value in the intersection matrix: a sample's private rare variants count on the diagonal but never reach this figure.
 - Both axes are clustered, so blocks of similar colour indicate variants and samples that share a VAF profile. Samples with a contamination relationship tend to cluster together.
 - The signature of contamination is a variant with high VAF in one sample (the donor) and clearly lower VAF in another (the contaminated sample).
 - White cells are true absences, not missing values.
