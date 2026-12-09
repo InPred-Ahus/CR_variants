@@ -59,6 +59,31 @@ jobs:
           --output_dir TEST/cr_variants_test_tmp                                     \
           --tmp
 
+    - name: Run with --RNA flag for per-sample tables
+      run: |
+        uv run cross_reference_GL_DB.py                                              \
+          --TSOPPI_folder data/TSO500_postprocessing/251211_NB552811_0117_AHTJM2BGYX \
+          --alias "Test_Run_RNA"                                                     \
+          --output_dir TEST/cr_variants_test_rna                                     \
+          --RNA
+
+    - name: Run with --anonym flag
+      run: |
+        uv run cross_reference_GL_DB.py                                              \
+          --TSOPPI_folder data/TSO500_postprocessing/251211_NB552811_0117_AHTJM2BGYX \
+          --alias "Test_Run_Anonym"                                                  \
+          --output_dir TEST/cr_variants_test_anonym                                  \
+          --anonym
+
+    - name: Run with --anonym and --RNA flags
+      run: |
+        uv run cross_reference_GL_DB.py                                              \
+          --TSOPPI_folder data/TSO500_postprocessing/251211_NB552811_0117_AHTJM2BGYX \
+          --alias "Test_Run_Anonym"                                                  \
+          --output_dir TEST/cr_variants_test_anonym                                  \
+          --RNA                                                                      \
+          --anonym
+
     - name: Run VAF threshold parameter sweep
       run: bash run_vaf_sweep.sh
 
