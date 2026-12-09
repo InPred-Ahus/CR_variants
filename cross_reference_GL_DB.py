@@ -23,6 +23,8 @@ Usage
         --TSOPPI_folder PATH        \\
         [--alias NAME]              \\
         [--VAF_th 0.02]             \\
+        [--RNA] [--RDP_th 100]      \\
+        [--anonym]                  \\
         [--output_dir PATH]         \\
         [--tmp]
 
@@ -33,8 +35,15 @@ Outputs (written to output_dir, default: TSOPPI_folder)
     {alias}_GL_DB_intersection_heatmap.pdf    barplot + intersection heatmap
     {alias}_GL_DB_variant_sample_heatmap.pdf  VAF heatmap (overlap variants only)
     {sample}_GL_DB_filtered_variants.tsv      per-sample filtered tables (--tmp)
+
+With --RNA, four more outputs are written with an _RNA infix (cross-reference
+table, intersection matrix, intersection heatmap, variant-sample RVAF heatmap).
+
+With --anonym, sample IDs are replaced by ID01, ID02, ... everywhere and
+{alias}_sample_id_key.tsv maps pseudonyms back to the real IDs (keep it private).
 """
 import argparse
+import secrets
 import sys
 from pathlib import Path
 
@@ -77,8 +86,30 @@ def parse_args() -> argparse.Namespace:
         default=100,
         metavar="INT",
         help="Minimum RNA read depth (RDP) for a variant to be assessed in the "
-             "RNA analysis. The RNA figures are skipped if the PCGR TSVs lack "
-             "the RDP/RVAF columns.",
+             "RNA analysis. Only used with --RNA.",
+    )
+    parser.add_argument(
+        "--RNA",
+        action="store_true",
+        default=False,
+        help="Also run the RNA analysis (RVAF). Requires the PCGR TSVs to carry "
+             "the RDP and RVAF columns; skipped with a message otherwise.",
+    )
+    parser.add_argument(
+        "--anonym",
+        action="store_true",
+        default=False,
+        help="Replace sample IDs with pseudonyms (ID01, ID02, ...) in every "
+             "output, and write a sample_id <-> anonymised_id key table.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        metavar="INT",
+        help="Seed for the anonymisation order (only used with --anonym). "
+             "Makes the pseudonym assignment reproducible; without it a random "
+             "seed is chosen and reported.",
     )
     parser.add_argument(
         "--output_dir",
@@ -222,6 +253,47 @@ def load_gl_db_variants(tsv_path         : Path,
         df = df.filter(pl.col("AF_TUMOR") <= vaf_th)
 
     return df.select(_VARIANT_COLS)
+
+
+def build_anonymisation_map(sample_ids: list[str], seed: int | None = None) -> dict[str, str]:
+    """
+    Map real sample IDs to pseudonyms (ID01, ID02, ...) in shuffled order.
+
+    The assignment order is shuffled so the pseudonyms do not follow the
+    alphabetical order of the real IDs (which would let anyone holding the
+    cohort list reconstruct the mapping). Pass ``seed`` to make the shuffle
+    reproducible; without it a fresh random order is generated per run, and the
+    key table becomes the only way back to the real IDs.
+
+    Parameters
+    ----------
+    sample_ids : list[str]
+        Real sample identifiers (folder names).
+    seed : int | None
+        Seed for the shuffle. Same seed + same samples → same mapping.
+
+    Returns
+    -------
+    dict mapping real sample ID → anonymised ID
+    """
+    import random
+
+    ordered = sorted(sample_ids)
+    random.Random(seed).shuffle(ordered)
+    return {
+        sample_id: f"ID{index:02d}"
+        for index, sample_id in enumerate(ordered, start=1)
+    }
+
+
+def with_anonymised_sample_id(df: pl.DataFrame, sample_id: str) -> pl.DataFrame:
+    """
+    Overwrite VCF_SAMPLE_ID with the output-facing (possibly pseudonymous) ID.
+
+    The column is exported in the per-sample `--tmp` tables, so leaving it
+    untouched would leak the real sample name into an otherwise anonymised run.
+    """
+    return df.with_columns(pl.lit(sample_id).alias("VCF_SAMPLE_ID"))
 
 
 # --------------- #
@@ -692,6 +764,9 @@ def plot_intersection_heatmap(matrix        : pl.DataFrame,
         mat, cmap=cmap, vmin=0, vmax=vmax,
         aspect="auto", interpolation="nearest",
     )
+    # Rasterise the colour mesh only: labels and axes stay vector, but the PDF
+    # no longer carries one vector object per cell when the matrix is large.
+    im.set_rasterized(True)
     # Mark the diagonal (self-counts) with a neutral grey background so it reads
     # as a separate reference. The shading is structural: it is drawn for every
     # diagonal cell, including zeros, so the diagonal never looks like the
@@ -871,6 +946,9 @@ def plot_variant_sample_heatmap(vaf_data       : dict[str, dict[str, float]],
         vaf_matrix, cmap=cmap, vmin=0, vmax=1,
         aspect="equal", interpolation="nearest",
     )
+    # Rasterise the colour mesh only: labels and axes stay vector, but the PDF
+    # no longer carries one vector object per cell when the matrix is large.
+    im.set_rasterized(True)
 
     # Cell text: "{vaf:.2f}" with optional "*" suffix; adaptive color
     for i in range(n_samples):
@@ -907,8 +985,8 @@ def plot_variant_sample_heatmap(vaf_data       : dict[str, dict[str, float]],
 
     # Title
     title = (
-        f"{alias} — GL_DB Variant {value_label} Matrix\n"
-        f"Shared variants only (≥2 samples)   |   * : {star_note}"
+        f"{alias} — GL_DB Variants {value_label} Matrix\n"
+        f"Shared variants only (≥2 samples) | * : {star_note}"
     )
     fig.suptitle(title, fontsize=10, fontweight="bold")
 
@@ -1026,6 +1104,33 @@ def main() -> None:
         print("[ERROR] No PCGR tiers TSV files found under the given folder.", file=sys.stderr)
         sys.exit(1)
 
+    # --------------------------------------------------------------- #
+    # Optional pseudonymisation, applied before anything is written    #
+    # --------------------------------------------------------------- #
+    if args.anonym:
+        seed = args.seed
+        if seed is None:
+            seed = secrets.randbits(32)
+            print(f"[INFO] No --seed given; using seed {seed} for the "
+                  "anonymisation order. Pass --seed to reproduce this mapping.")
+
+        id_map = build_anonymisation_map(list(pcgr_files), seed=seed)
+        # Order samples by pseudonym so matrix rows/columns run ID01, ID02, ...
+        pcgr_files = {
+            new_id: pcgr_files[real_id]
+            for real_id, new_id in sorted(id_map.items(), key=lambda item: item[1])
+        }
+
+        key_path = output_dir / f"{args.alias}_sample_id_key.tsv"
+        pl.DataFrame({
+            "sample_id":     list(id_map),
+            "anonymised_id": list(id_map.values()),
+        }).sort("anonymised_id").write_csv(key_path, separator="\t")
+        print(f"[WARNING] Sample IDs anonymised ({len(id_map)} samples, seed {seed}). "
+              f"Keep {key_path.name} private — it is the only link to the real IDs.")
+    elif args.seed is not None:
+        print("[INFO] --seed only applies to --anonym; ignoring it.")
+
 
     # ---------------------------------------------------- #
     # Step 1: Per-sample filtering (VAF threshold applied) #
@@ -1033,6 +1138,8 @@ def main() -> None:
     filtered: dict[str, pl.DataFrame] = {}
     for sample_id, tsv_path in pcgr_files.items():
         df = load_gl_db_variants(tsv_path, args.VAF_th)
+        if args.anonym:
+            df = with_anonymised_sample_id(df, sample_id)
         filtered[sample_id] = df
         print(f"; Sample: {sample_id} - Hits: {df.height}")
 
@@ -1046,6 +1153,11 @@ def main() -> None:
     # Step 2: Complete GL_DB data per sample (no VAF threshold)
     # ------------------------------------------------------------------
     complete = load_complete_gl_db_data(pcgr_files)
+    if args.anonym:
+        complete = {
+            sample_id: with_anonymised_sample_id(df, sample_id)
+            for sample_id, df in complete.items()
+        }
 
 
     # ------------------------------------------------------- #
@@ -1094,16 +1206,22 @@ def main() -> None:
                                     filtered_cells)
 
     # ------------------------------------------------------------- #
-    # Steps 7-9: RNA arm — is the same signal detected in the RNA?  #
+    # Steps 7-9: RNA arm — opt-in via --RNA                          #
     # ------------------------------------------------------------- #
-    missing_rna = [sid for sid, path in pcgr_files.items()
-                   if not tsv_has_rna_columns(path)]
-    if missing_rna:
-        print(f"[INFO] RDP/RVAF columns missing for {', '.join(missing_rna)}; "
-              "skipping RNA analysis.")
+    if not args.RNA:
+        print("[INFO] RNA analysis not requested (pass --RNA to enable).")
     else:
-        analyse_rna(pcgr_files, filtered, output_dir,
-                    args.alias, args.VAF_th, args.RDP_th)
+        missing_rna = [sid for sid, path in pcgr_files.items()
+                       if not tsv_has_rna_columns(path)]
+        if missing_rna:
+            print(f"[INFO] --RNA requested but RDP/RVAF columns are missing for "
+                  f"{', '.join(missing_rna)}; skipping RNA analysis.")
+        else:
+            analyse_rna(pcgr_files, filtered, output_dir,
+                        args.alias, args.VAF_th, args.RDP_th)
+
+if __name__ == "__main__":
+    main()
 
 if __name__ == "__main__":
     main()
