@@ -63,6 +63,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from cross_reference_GL_DB import (
     _VARIANT_COLS,
     _XREF_COLS,
+    build_anonymisation_map,
     build_cross_reference_table,
     build_intersection_matrix,
     build_overlap_vaf_matrix,
@@ -75,6 +76,7 @@ from cross_reference_GL_DB import (
     plot_intersection_heatmap,
     plot_variant_sample_heatmap,
     tsv_has_rna_columns,
+    with_anonymised_sample_id,
 )
 
 
@@ -1029,9 +1031,34 @@ def test_main_end_to_end(tmp_path: Path, monkeypatch, capsys) -> None:
     assert written.height == 3
     assert written.columns == _XREF_COLS
 
-    # No RDP/RVAF columns in this fixture: the RNA arm must be skipped cleanly
+    # No --RNA flag: the RNA arm must not run even though the folder is DNA-only
     assert not (out / "E2E_GL_DB_RNA_intersection_heatmap.pdf").exists()
-    assert "skipping RNA analysis" in capsys.readouterr().out
+    assert "RNA analysis not requested" in capsys.readouterr().out
+
+
+def test_main_without_rna_flag_skips_rna_even_when_columns_exist(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """The RNA arm is opt-in: RNA columns alone must not trigger it."""
+    run = _rna_dataset_as_run_folder(tmp_path / "run")
+    out = tmp_path / "out"
+
+    _run_cli(monkeypatch, run, out)
+
+    assert list(out.glob("*_RNA_*")) == []
+    assert "RNA analysis not requested" in capsys.readouterr().out
+
+
+def test_main_rna_flag_without_columns_reports_and_skips(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    run = _dataset_as_run_folder(tmp_path / "run")  # DNA-only TSVs
+    out = tmp_path / "out"
+
+    _run_cli(monkeypatch, run, out, "--RNA")
+
+    assert list(out.glob("*_RNA_*")) == []
+    assert "RDP/RVAF columns are missing" in capsys.readouterr().out
 
 
 def test_main_end_to_end_with_rna(tmp_path: Path, monkeypatch) -> None:
@@ -1039,7 +1066,7 @@ def test_main_end_to_end_with_rna(tmp_path: Path, monkeypatch) -> None:
     run = _rna_dataset_as_run_folder(tmp_path / "run")
     out = tmp_path / "out"
 
-    _run_cli(monkeypatch, run, out)
+    _run_cli(monkeypatch, run, out, "--RNA")
 
     for name in (
         "E2E_GL_DB_RNA_cross_reference_table.tsv",
@@ -1076,7 +1103,7 @@ def test_main_rna_depth_threshold_can_empty_the_reference_set(
     run = _rna_dataset_as_run_folder(tmp_path / "run")
     out = tmp_path / "out"
 
-    _run_cli(monkeypatch, run, out, "--RDP_th", "100000")
+    _run_cli(monkeypatch, run, out, "--RNA", "--RDP_th", "100000")
 
     rna_matrix = pl.read_csv(out / "E2E_GL_DB_RNA_intersection_matrix.tsv", separator="\t")
     assert rna_matrix.select(["A", "B", "C", "D"]).to_numpy().sum() == 0
@@ -1114,4 +1141,147 @@ def test_main_exits_without_pcgr_files(tmp_path: Path, monkeypatch) -> None:
 
     with pytest.raises(SystemExit):
         _run_cli(monkeypatch, empty_run, tmp_path / "out")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Anonymisation
+# ─────────────────────────────────────────────────────────────────────────────
+
+_SAMPLES = [f"S{index:02d}" for index in range(20)]
+
+
+def test_anonymisation_map_is_a_bijection() -> None:
+    mapping = build_anonymisation_map(["S2", "S1", "S10"], seed=1)
+
+    assert set(mapping) == {"S1", "S2", "S10"}
+    assert sorted(mapping.values()) == ["ID01", "ID02", "ID03"]
+
+
+def test_anonymisation_map_ignores_input_order() -> None:
+    """Samples are sorted before shuffling, so dict order cannot change the result."""
+    assert build_anonymisation_map(["B", "A", "C"], seed=7) == \
+           build_anonymisation_map(["C", "A", "B"], seed=7)
+
+
+def test_anonymisation_map_is_reproducible_with_seed() -> None:
+    assert build_anonymisation_map(_SAMPLES, seed=42) == \
+           build_anonymisation_map(_SAMPLES, seed=42)
+
+
+def test_anonymisation_map_varies_with_seed() -> None:
+    assert build_anonymisation_map(_SAMPLES, seed=1) != \
+           build_anonymisation_map(_SAMPLES, seed=2)
+
+
+def test_anonymisation_map_is_random_without_seed() -> None:
+    """Two unseeded calls must differ (collision odds are 1 in 20!)."""
+    assert build_anonymisation_map(_SAMPLES) != build_anonymisation_map(_SAMPLES)
+
+
+def test_anonymisation_map_does_not_follow_alphabetical_order() -> None:
+    """Sorted assignment would let anyone with the cohort list rebuild the map."""
+    mapping = build_anonymisation_map(_SAMPLES, seed=3)
+    by_pseudonym = [sample for sample, _ in sorted(mapping.items(), key=lambda kv: kv[1])]
+
+    assert by_pseudonym != sorted(_SAMPLES)
+
+
+def test_with_anonymised_sample_id_replaces_column() -> None:
+    df = _make_df([("1:g.1A>T", 0.01, "G1", "REAL_SAMPLE")])
+
+    renamed = with_anonymised_sample_id(df, "ID07")
+
+    assert renamed["VCF_SAMPLE_ID"].to_list() == ["ID07"]
+    assert "REAL_SAMPLE" not in renamed["VCF_SAMPLE_ID"].to_list()
+
+
+def test_main_anonym_writes_key_and_hides_real_ids(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    run = _rna_dataset_as_run_folder(tmp_path / "run")
+    out = tmp_path / "out"
+
+    _run_cli(monkeypatch, run, out, "--anonym", "--tmp", "--RNA", "--seed", "11")
+
+    # Key table maps the four real IDs to sequential pseudonyms, ordered by pseudonym
+    key = pl.read_csv(out / "E2E_sample_id_key.tsv", separator="\t")
+    assert key.columns == ["sample_id", "anonymised_id"]
+    assert sorted(key["sample_id"].to_list()) == ["A", "B", "C", "D"]
+    assert key["anonymised_id"].to_list() == ["ID01", "ID02", "ID03", "ID04"]
+
+    # Tables and file names expose pseudonyms only
+    xref = pl.read_csv(out / "E2E_GL_DB_cross_reference_table.tsv", separator="\t")
+    assert set(xref["sampleID_reference"].to_list()) <= {"ID01", "ID02", "ID03", "ID04"}
+
+    matrix = pl.read_csv(out / "E2E_GL_DB_intersection_matrix.tsv", separator="\t")
+    assert matrix["sample"].to_list() == ["ID01", "ID02", "ID03", "ID04"]
+    assert matrix.columns[1:] == ["ID01", "ID02", "ID03", "ID04"]
+
+    # --tmp tables are named and tagged after the pseudonym
+    pseudonym = key["anonymised_id"][0]
+    tmp_table = pl.read_csv(out / f"{pseudonym}_GL_DB_filtered_variants.tsv", separator="\t")
+    assert set(tmp_table["VCF_SAMPLE_ID"].to_list()) == {pseudonym}
+
+    # No real sample ID may survive in any shared artefact (the key is private)
+    for path in out.iterdir():
+        if path.suffix == ".tsv" and "key" not in path.name:
+            text = path.read_text()
+            for real_id in ("A", "B", "C", "D"):
+                assert f"\t{real_id}\t" not in text, path.name
+                assert f"\t{real_id}\n" not in text, path.name
+    # Per-sample output files are named after the pseudonym, never the real ID
+    per_sample = sorted(p.name for p in out.glob("*_GL_DB_filtered_variants.tsv"))
+    assert per_sample == [f"ID{index:02d}_GL_DB_filtered_variants.tsv" for index in range(1, 5)]
+
+    assert "Keep" in capsys.readouterr().out
+
+
+def test_main_anonym_is_reproducible_with_seed(tmp_path: Path, monkeypatch) -> None:
+    run = _rna_dataset_as_run_folder(tmp_path / "run")
+    out_a, out_b = tmp_path / "a", tmp_path / "b"
+
+    _run_cli(monkeypatch, run, out_a, "--anonym", "--seed", "5")
+    _run_cli(monkeypatch, run, out_b, "--anonym", "--seed", "5")
+
+    key_a = pl.read_csv(out_a / "E2E_sample_id_key.tsv", separator="\t")
+    key_b = pl.read_csv(out_b / "E2E_sample_id_key.tsv", separator="\t")
+    assert key_a.equals(key_b)
+
+
+def test_main_anonym_changes_mapping_with_different_seed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    run = _rna_dataset_as_run_folder(tmp_path / "run")
+    out_a, out_b = tmp_path / "a", tmp_path / "b"
+
+    _run_cli(monkeypatch, run, out_a, "--anonym", "--seed", "1")
+    _run_cli(monkeypatch, run, out_b, "--anonym", "--seed", "2")
+
+    key_a = pl.read_csv(out_a / "E2E_sample_id_key.tsv", separator="\t")
+    key_b = pl.read_csv(out_b / "E2E_sample_id_key.tsv", separator="\t")
+    assert not key_a.equals(key_b)
+
+
+def test_main_anonym_without_seed_reports_the_seed(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    run = _rna_dataset_as_run_folder(tmp_path / "run")
+
+    _run_cli(monkeypatch, run, tmp_path / "out", "--anonym")
+
+    assert "using seed" in capsys.readouterr().out
+
+
+def test_main_seed_without_anonym_is_ignored(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    run = _make_run_folder(tmp_path / "run", {
+        "S1": [_variant("1:g.1A>T", "0.010")],
+        "S2": [_variant("1:g.1A>T", "0.400")],
+    })
+
+    _run_cli(monkeypatch, run, tmp_path / "out", "--seed", "5")
+
+    assert not (tmp_path / "out" / "E2E_sample_id_key.tsv").exists()
+    assert "--seed only applies to --anonym" in capsys.readouterr().out
 
