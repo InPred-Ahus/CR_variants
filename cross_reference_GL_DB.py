@@ -685,7 +685,6 @@ def plot_intersection_heatmap(matrix        : pl.DataFrame,
     """
     import matplotlib.pyplot as plt
     plt.switch_backend("Agg")
-    import matplotlib.gridspec as gridspec
     import numpy as np
 
     sample_ids = matrix["sample"].to_list()
@@ -713,18 +712,33 @@ def plot_intersection_heatmap(matrix        : pl.DataFrame,
     # Custom sequential ramp anchored at pure white so 0 counts read as no signal
     cmap = cmap if cmap is not None else _blue_ramp_zero_white()
 
-    # Figure geometry scales with sample count
-    fig_w = max(8.0, n * 2.0)
-    fig   = plt.figure(figsize=(fig_w, fig_w * 1.05), facecolor="white")
-    # Single-column GridSpec for barplot and heatmap
-    gs = gridspec.GridSpec(
-        2, 1, figure=fig,
-        height_ratios=[1, 3],
-        hspace=0.2,
-        left=0.15, right=0.92, top=0.93, bottom=0.18,
-    )
-    ax_bar  = fig.add_subplot(gs[0])
-    ax_heat = fig.add_subplot(gs[1], sharex=ax_bar)
+    # ── Figure geometry ──────────────────────────────────────────────────────
+    # Panel heights are specified in inches and placed explicitly, so the
+    # barplot keeps a fixed, readable height instead of taking a fraction of a
+    # figure that grows with the cohort. The matrix absorbs the remaining space.
+    bar_h   = 2.2                                  # inches
+    heat_h  = max(6.0, n * 0.45)                   # inches
+    left_in, right_in   = 1.8, 1.6                 # room for y-label / colourbar
+    top_in,  bottom_in  = 1.3, 1.1                 # title / x-label + legend
+    gap_in              = 0.4                      # space between the panels
+
+    fig_w = max(8.0, n * 1.1)                      # narrower than before
+    fig_h = top_in + bar_h + gap_in + heat_h + bottom_in
+    plot_w = fig_w - left_in - right_in
+
+    fig = plt.figure(figsize=(fig_w, fig_h), facecolor="white")
+    ax_bar = fig.add_axes([
+        left_in / fig_w,
+        (bottom_in + heat_h + gap_in) / fig_h,
+        plot_w / fig_w,
+        bar_h / fig_h,
+    ])
+    ax_heat = fig.add_axes([
+        left_in / fig_w,
+        bottom_in / fig_h,
+        plot_w / fig_w,
+        heat_h / fig_h,
+    ], sharex=ax_bar)
 
     # ── Barplot ──────────────────────────────────────────────────────────────
     # Bars follow the figure hue: darkest tone of the ramp (blue DNA / red RNA)
